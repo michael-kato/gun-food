@@ -831,37 +831,474 @@ def _nonempty(tools):
     return kept
 
 
-def apply_boolean(obj: bpy.types.Object, tool_me: bpy.types.Mesh, operation: str) -> str:
-    """Bake a boolean into obj's mesh. Tries the fast Manifold solver, falls back to Exact."""
+def _eval_in_scene(obj: bpy.types.Object, scene: bpy.types.Scene) -> bpy.types.Mesh:
+    """Evaluate ``obj``'s modifiers inside ``scene`` without touching ``bpy.context.scene``."""
+    vl = scene.view_layers[0]
+    vl.update()
+    dg = vl.depsgraph
+    if dg is None:
+        with bpy.context.temp_override(scene=scene, view_layer=vl):
+            dg = bpy.context.evaluated_depsgraph_get()
+    return bpy.data.meshes.new_from_object(obj.evaluated_get(dg))
+
+
+def apply_boolean(
+    obj: bpy.types.Object,
+    tool_me: bpy.types.Mesh,
+    operation: str,
+    *,
+    scene: bpy.types.Scene | None = None,
+    remove_tool: bool = True,
+) -> str:
+    """Bake a boolean into obj's mesh inside an isolated scratch scene.
+
+    Tries the fast Manifold solver and falls back to Exact. Never links temporary
+    objects into ``bpy.context.scene.collection``.
+    """
+    owns_scene = scene is None
+    if owns_scene:
+        scene = bpy.data.scenes.new("_bool_scratch")
+    linked_obj = False
     tool = bpy.data.objects.new("_tool", tool_me)
-    bpy.context.scene.collection.objects.link(tool)
-    before = len(obj.data.polygons)
-    used = "failed"
-    for solver in ("MANIFOLD", "EXACT"):
-        mod = obj.modifiers.new("headstamp", "BOOLEAN")
-        mod.operation = operation
-        mod.object = tool
-        mod.solver = solver
-        if solver == "EXACT":
-            mod.use_self = True
-            mod.use_hole_tolerant = True
-        dg = bpy.context.evaluated_depsgraph_get()
-        new_me = bpy.data.meshes.new_from_object(obj.evaluated_get(dg))
-        obj.modifiers.remove(mod)
-        if len(new_me.polygons) > before:
-            old = obj.data
-            new_me.name = old.name
-            for i, m in enumerate(old.materials):
-                if i >= len(new_me.materials):
-                    new_me.materials.append(m)
-            obj.data = new_me
-            bpy.data.meshes.remove(old)
-            used = solver
-            break
-        bpy.data.meshes.remove(new_me)
-    bpy.data.objects.remove(tool)
-    bpy.data.meshes.remove(tool_me)
-    return used
+    try:
+        if obj.name not in scene.collection.objects:
+            scene.collection.objects.link(obj)
+            linked_obj = True
+        scene.collection.objects.link(tool)
+        before = len(obj.data.polygons)
+        used = "failed"
+        for solver in ("MANIFOLD", "EXACT"):
+            mod = obj.modifiers.new("headstamp", "BOOLEAN")
+            mod.operation = operation
+            mod.object = tool
+            mod.solver = solver
+            if solver == "EXACT":
+                mod.use_self = True
+                mod.use_hole_tolerant = True
+            new_me = _eval_in_scene(obj, scene)
+            obj.modifiers.remove(mod)
+            if len(new_me.polygons) > before:
+                old = obj.data
+                new_me.name = old.name
+                for i, m in enumerate(old.materials):
+                    if i >= len(new_me.materials):
+                        new_me.materials.append(m)
+                obj.data = new_me
+                bpy.data.meshes.remove(old)
+                used = solver
+                break
+            bpy.data.meshes.remove(new_me)
+        return used
+    finally:
+        if linked_obj and obj.name in scene.collection.objects:
+            scene.collection.objects.unlink(obj)
+        bpy.data.objects.remove(tool)
+        if remove_tool:
+            bpy.data.meshes.remove(tool_me)
+        if owns_scene:
+            bpy.data.scenes.remove(scene)
+
+
+def _mesh_arrays(me: bpy.types.Mesh):
+    """Extract vertex coordinates and polygon loop arrays from ``me`` via fast bulk reads."""
+    nv, nl, npoly = len(me.vertices), len(me.loops), len(me.polygons)
+    co = np.empty(nv * 3, dtype=np.float32)
+    me.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    lv = np.empty(nl, dtype=np.int32)
+    me.loops.foreach_get("vertex_index", lv)
+    ls = np.empty(npoly, dtype=np.int32)
+    lt = np.empty(npoly, dtype=np.int32)
+    mats = np.empty(npoly, dtype=np.int32)
+    me.polygons.foreach_get("loop_start", ls)
+    me.polygons.foreach_get("loop_total", lt)
+    me.polygons.foreach_get("material_index", mats)
+    return co, lv, ls, lt, mats
+
+
+def _tools_max_z_mm(tools) -> float:
+    """Highest vertex Z (mm) across all headstamp tool meshes."""
+    z_max = 0.0
+    for tool_me, _ in tools:
+        nv = len(tool_me.vertices)
+        if not nv:
+            continue
+        co = np.empty(nv * 3, dtype=np.float32)
+        tool_me.vertices.foreach_get("co", co)
+        z_max = max(z_max, float(co[2::3].max()) / MM)
+    return z_max
+
+
+def _head_cut_height_mm(tools, region, case) -> tuple[float, float]:
+    """Return ``(z_cut_mm, tool_max_z_mm)`` safely above tool bounds and below profile transitions."""
+    tool_max_z = _tools_max_z_mm(tools)
+    reg_z1 = region[3] if region else 0.0
+    if case is not None and case.rimfire:
+        # Stay above the rimfire tool's inside offset (0.20 mm) and below the inner web floor (0.35 mm)
+        # so the head submesh has a single clean outer boundary loop.
+        lo = tool_max_z + 0.06
+        hi = case.web - 0.03
+        z_cut = min(tool_max_z + 0.08, hi) if hi > lo else max(lo, reg_z1 + 0.08)
+        return z_cut, tool_max_z
+    z_cut = max(tool_max_z, reg_z1) + 0.08
+    if case is not None and case.rim_thickness > 0:
+        hi = case.rim_thickness - 0.10
+        if hi > tool_max_z + 0.05:
+            z_cut = min(z_cut, hi)
+    return z_cut, tool_max_z
+
+
+def _boundary_half_edges(lv: np.ndarray, ls: np.ndarray, lt: np.ndarray, seam_mask: np.ndarray) -> set[tuple[int, int]]:
+    """Directed open-boundary half-edges ``(u, v)`` whose endpoints both lie in ``seam_mask``."""
+    # Only polygons that have at least two vertices in seam_mask can contribute a seam edge.
+    poly_seam = np.add.reduceat(seam_mask[lv].astype(np.int32), ls) >= 2
+    cand: set[tuple[int, int]] = set()
+    for p in np.nonzero(poly_seam)[0]:
+        s = int(ls[p])
+        t = int(lt[p])
+        ring = lv[s : s + t]
+        for i in range(t):
+            u = int(ring[i])
+            v = int(ring[(i + 1) % t])
+            if seam_mask[u] and seam_mask[v]:
+                cand.add((u, v))
+    return {e for e in cand if (e[1], e[0]) not in cand}
+
+
+def _slice_and_cap_head(me: bpy.types.Mesh, z_cut_mm: float, tool_max_z_mm: float):
+    """Partition ``me`` into a capped manifold head submesh and untouched NumPy upper-body arrays.
+
+    Returns ``(head_me, slice_info)`` or ``None`` if the cut does not yield a clean manifold cap.
+    """
+    npoly = len(me.polygons)
+    if npoly < 64:
+        return None
+    co, lv, ls, lt, mats = _mesh_arrays(me)
+    v_low = co[:, 2] <= np.float32(z_cut_mm * MM)
+    if not v_low.any():
+        return None
+    head_mask = np.add.reduceat(v_low[lv].astype(np.int32), ls) > 0
+    head_idx = np.nonzero(head_mask)[0]
+    body_idx = np.nonzero(~head_mask)[0]
+    # Require a meaningful reduction so tiny/edge-case meshes just run full-mesh.
+    if not head_idx.size or not body_idx.size or head_idx.size >= int(npoly * 0.6):
+        return None
+
+    # Gather loop slices for head and body polygons.
+    def _gather(p_idx):
+        p_lt = lt[p_idx]
+        p_ls = np.empty(p_idx.size, dtype=np.int32)
+        p_ls[0] = 0
+        if p_idx.size > 1:
+            np.cumsum(p_lt[:-1], out=p_ls[1:])
+        total_l = int(p_ls[-1] + p_lt[-1])
+        # Vectorized loop index gather
+        orig_starts = ls[p_idx]
+        l_ids = np.repeat(orig_starts, p_lt) + (np.arange(total_l, dtype=np.int32) - np.repeat(p_ls, p_lt))
+        return lv[l_ids], p_ls, p_lt, mats[p_idx]
+
+    h_lv_orig, h_ls, h_lt, _ = _gather(head_idx)
+    b_lv_orig, b_ls, b_lt, b_mats = _gather(body_idx)
+
+    # Compact body vertices (preserving exact float32 coordinates).
+    b_used = np.zeros(len(co), dtype=bool)
+    b_used[b_lv_orig] = True
+    h_used = np.zeros(len(co), dtype=bool)
+    h_used[h_lv_orig] = True
+    shared_orig = np.nonzero(b_used & h_used)[0]
+    if not shared_orig.size:
+        return None
+
+    b_orig_verts = np.nonzero(b_used)[0]
+    b_remap = np.full(len(co), -1, dtype=np.int32)
+    b_remap[b_orig_verts] = np.arange(b_orig_verts.size, dtype=np.int32)
+    b_co = co[b_orig_verts].copy()
+    b_lv = b_remap[b_lv_orig]
+    b_seam_indices = b_remap[shared_orig]
+    b_seam_mask = np.zeros(len(b_co), dtype=bool)
+    b_seam_mask[b_seam_indices] = True
+    body_b_edges = _boundary_half_edges(b_lv, b_ls, b_lt, b_seam_mask)
+    if not body_b_edges:
+        return None
+
+    # Build a small BMesh for ONLY the head polygons, validate boundary loops, and cap.
+    h_orig_verts = np.nonzero(h_used)[0]
+    h_remap = np.full(len(co), -1, dtype=np.int32)
+    h_remap[h_orig_verts] = np.arange(h_orig_verts.size, dtype=np.int32)
+    h_lv = h_remap[h_lv_orig]
+    h_co = co[h_orig_verts]
+
+    bm = bmesh.new()
+    try:
+        bm_verts = [bm.verts.new(p) for p in h_co.tolist()]
+        for i in range(head_idx.size):
+            s = int(h_ls[i])
+            t = int(h_lt[i])
+            bm.faces.new([bm_verts[int(h_lv[s + j])] for j in range(t)])
+        bm.edges.ensure_lookup_table()
+
+        b_edges = []
+        for e in bm.edges:
+            nf = len(e.link_faces)
+            if nf == 1:
+                b_edges.append(e)
+            elif nf != 2:
+                return None
+        if not b_edges:
+            return None
+
+        # Every boundary vertex must have boundary degree 2 (no pinched/bowtie vertices).
+        b_vert_edges: dict = {}
+        for e in b_edges:
+            for v in e.verts:
+                b_vert_edges.setdefault(v, []).append(e)
+        if any(len(es) != 2 for es in b_vert_edges.values()):
+            return None
+
+        # Trace boundary loops and verify all boundary vertices sit safely above the tools.
+        min_safe_z = (tool_max_z_mm + 0.02) * MM
+        visited_e: set = set()
+        loops = []
+        for start_e in b_edges:
+            if start_e in visited_e:
+                continue
+            loop_edges = []
+            cur_e = start_e
+            cur_v = start_e.verts[0]
+            while cur_e not in visited_e:
+                visited_e.add(cur_e)
+                loop_edges.append(cur_e)
+                nxt_v = cur_e.other_vert(cur_v)
+                if nxt_v.co.z <= min_safe_z:
+                    return None
+                es = b_vert_edges[nxt_v]
+                cur_e = es[0] if es[1] == cur_e else es[1]
+                cur_v = nxt_v
+            loops.append(loop_edges)
+
+        cap_faces = []
+        if len(loops) == 1:
+            # Rimfire: single outer boundary loop -> triangle fan to centroid.
+            loop_edges = loops[0]
+            loop_verts = list({v for e in loop_edges for v in e.verts})
+            cx = sum(v.co.x for v in loop_verts) / len(loop_verts)
+            cy = sum(v.co.y for v in loop_verts) / len(loop_verts)
+            cz = sum(v.co.z for v in loop_verts) / len(loop_verts)
+            vc = bm.verts.new((cx, cy, cz))
+            for e in loop_edges:
+                f_adj = e.link_faces[0]
+                lp = next(l for l in f_adj.loops if l.edge == e)
+                u, v = lp.vert, lp.link_loop_next.vert
+                f_cap = bm.faces.new((v, u, vc))
+                f_cap.material_index = 1
+                cap_faces.append(f_cap)
+        elif len(loops) == 2:
+            # Centerfire: outer rim loop + inner primer pocket loop -> bridge edge loops.
+            res = bmesh.ops.bridge_loops(bm, edges=b_edges)
+            cap_faces = res.get("faces", [])
+            if not cap_faces:
+                return None
+            for f_cap in cap_faces:
+                f_cap.material_index = 1
+        else:
+            return None
+
+        bm.edges.ensure_lookup_table()
+        if not all(e.is_manifold for e in bm.edges):
+            return None
+        if bm.calc_volume(signed=True) <= 0.0:
+            bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+            if bm.calc_volume(signed=True) <= 0.0:
+                return None
+
+        head_me = bpy.data.meshes.new("_head_sub")
+        bm.to_mesh(head_me)
+        # Two slots so material_index == 1 on cap faces survives MANIFOLD and EXACT booleans.
+        mat0 = me.materials[0] if len(me.materials) else None
+        head_me.materials.append(mat0)
+        head_me.materials.append(mat0)
+    finally:
+        bm.free()
+
+    slice_info = {
+        "b_co": b_co,
+        "b_lv": b_lv,
+        "b_ls": b_ls,
+        "b_lt": b_lt,
+        "b_mats": b_mats,
+        "b_seam_indices": b_seam_indices,
+        "b_seam_co": b_co[b_seam_indices],
+        "body_b_edges": body_b_edges,
+    }
+    return head_me, slice_info
+
+
+def _restitch_head_and_body(head_stamped: bpy.types.Mesh, slice_info: dict, name: str, materials) -> bpy.types.Mesh | None:
+    """Remove temporary cap faces from ``head_stamped``, weld seam vertices onto the untouched upper body,
+    and verify a watertight, consistently oriented seam. Returns ``None`` on any mismatch.
+    """
+    h_co, h_lv, h_ls, h_lt, h_mats = _mesh_arrays(head_stamped)
+    if not len(h_mats):
+        return None
+    keep_mask = h_mats != 1
+    cap_mask = ~keep_mask
+    if not keep_mask.any() or not cap_mask.any():
+        return None
+
+    # Gather kept head polygons and cap polygons' vertex sets to identify seam vertices.
+    keep_idx = np.nonzero(keep_mask)[0]
+    cap_idx = np.nonzero(cap_mask)[0]
+
+    def _gather(p_idx):
+        p_lt = h_lt[p_idx]
+        p_ls = np.empty(p_idx.size, dtype=np.int32)
+        p_ls[0] = 0
+        if p_idx.size > 1:
+            np.cumsum(p_lt[:-1], out=p_ls[1:])
+        total_l = int(p_ls[-1] + p_lt[-1])
+        orig_starts = h_ls[p_idx]
+        l_ids = np.repeat(orig_starts, p_lt) + (np.arange(total_l, dtype=np.int32) - np.repeat(p_ls, p_lt))
+        return h_lv[l_ids], p_ls, p_lt
+
+    hk_lv_orig, hk_ls, hk_lt = _gather(keep_idx)
+    hc_lv_orig, _, _ = _gather(cap_idx)
+
+    k_used = np.zeros(len(h_co), dtype=bool)
+    k_used[hk_lv_orig] = True
+    c_used = np.zeros(len(h_co), dtype=bool)
+    c_used[hc_lv_orig] = True
+    h_seam_orig = np.nonzero(k_used & c_used)[0]
+
+    b_seam_indices = slice_info["b_seam_indices"]
+    b_seam_co = slice_info["b_seam_co"]
+    if h_seam_orig.size != b_seam_indices.size:
+        return None
+
+    # Match each stamped head seam vertex 1-to-1 to its untouched body seam vertex within 1e-6 m.
+    h_seam_co = h_co[h_seam_orig].astype(np.float64)
+    b_seam_co64 = b_seam_co.astype(np.float64)
+    # Pairwise squared distances (small: ~200-500 seam vertices).
+    diff = h_seam_co[:, None, :] - b_seam_co64[None, :, :]
+    d2 = np.einsum("ijk,ijk->ij", diff, diff)
+    best_j = np.argmin(d2, axis=1)
+    best_d2 = d2[np.arange(h_seam_orig.size), best_j]
+    if float(best_d2.max()) > (1e-6) ** 2:
+        return None
+    # Must be a bijection (every body seam vertex matched exactly once).
+    if np.unique(best_j).size != b_seam_indices.size:
+        return None
+
+    # Build combined vertex table: [all body verts (untouched), non-seam kept head verts].
+    b_co = slice_info["b_co"]
+    nb_v = len(b_co)
+    h_interior_orig = np.nonzero(k_used & ~c_used)[0]
+    h_to_comb = np.full(len(h_co), -1, dtype=np.int32)
+    h_to_comb[h_seam_orig] = b_seam_indices[best_j]
+    h_to_comb[h_interior_orig] = nb_v + np.arange(h_interior_orig.size, dtype=np.int32)
+
+    hk_lv = h_to_comb[hk_lv_orig]
+    if (hk_lv < 0).any():
+        return None
+
+    # Verify watertight, consistently oriented seam: every body boundary half-edge (u, v)
+    # must have its exact reverse half-edge (v, u) on the kept head submesh.
+    comb_nv = nb_v + h_interior_orig.size
+    comb_seam_mask = np.zeros(comb_nv, dtype=bool)
+    comb_seam_mask[b_seam_indices] = True
+    head_b_edges = _boundary_half_edges(hk_lv, hk_ls, hk_lt, comb_seam_mask)
+    if slice_info["body_b_edges"] != {(v, u) for u, v in head_b_edges}:
+        return None
+
+    # Concatenate untouched body + stamped head into the final Blender mesh.
+    b_lv = slice_info["b_lv"]
+    b_ls = slice_info["b_ls"]
+    b_lt = slice_info["b_lt"]
+    b_mats = slice_info["b_mats"]
+
+    comb_co = np.vstack((b_co, h_co[h_interior_orig]))
+    comb_lv = np.concatenate((b_lv, hk_lv))
+    comb_lt = np.concatenate((b_lt, hk_lt))
+    comb_ls = np.concatenate((b_ls, hk_ls + np.int32(b_lv.size)))
+    comb_mats = np.concatenate((b_mats, np.zeros(hk_lt.size, dtype=np.int32)))
+
+    out = bpy.data.meshes.new(name)
+    out.vertices.add(comb_nv)
+    out.vertices.foreach_set("co", comb_co.astype(np.float32, copy=False).ravel())
+    out.loops.add(int(comb_lv.size))
+    out.loops.foreach_set("vertex_index", comb_lv)
+    out.polygons.add(int(comb_lt.size))
+    out.polygons.foreach_set("loop_start", comb_ls)
+    out.polygons.foreach_set("loop_total", comb_lt)
+    out.polygons.foreach_set("material_index", comb_mats)
+    for m in materials:
+        out.materials.append(m)
+    out.update(calc_edges=True)
+    return out
+
+
+def stamp_headstamp(me: bpy.types.Mesh, tools, region=None, case=None) -> tuple[bpy.types.Mesh, str]:
+    """Apply headstamp boolean ``tools`` to ``me`` inside a private scratch scene.
+
+    Slices and caps the lower head submesh so only polygons near the head enter boolean
+    evaluation, then removes the cap and welds the stamped head back onto the untouched
+    upper body. Automatically falls back to evaluating the full case mesh inside the
+    scratch scene if slicing, capping, boolean evaluation, or re-stitching fails.
+    """
+    if not tools:
+        return me, "none"
+
+    scratch = bpy.data.scenes.new("_headstamp_scratch")
+    temp_objs: list[bpy.types.Object] = []
+    temp_meshes: list[bpy.types.Mesh] = []
+    base_name = me.name
+    materials = list(me.materials)
+
+    def _run_on_mesh(target_me: bpy.types.Mesh) -> tuple[bpy.types.Mesh, str]:
+        ob = bpy.data.objects.new("_case", target_me)
+        scratch.collection.objects.link(ob)
+        temp_objs.append(ob)
+        solvers = set()
+        for tool_me, op in tools:
+            solvers.add(apply_boolean(ob, tool_me, op, scene=scratch, remove_tool=False))
+        res_me = ob.data
+        temp_objs.remove(ob)
+        bpy.data.objects.remove(ob)
+        return res_me, "/".join(sorted(solvers))
+
+    try:
+        z_cut_mm, tool_max_z_mm = _head_cut_height_mm(tools, region, case)
+        sliced = _slice_and_cap_head(me, z_cut_mm, tool_max_z_mm)
+        if sliced is not None:
+            head_me, slice_info = sliced
+            temp_meshes.append(head_me)
+            stamped_head, solver = _run_on_mesh(head_me)
+            # _run_on_mesh may have replaced head_me with a new mesh; track the live one for cleanup.
+            if stamped_head is not head_me:
+                if head_me in temp_meshes:
+                    temp_meshes.remove(head_me)
+                temp_meshes.append(stamped_head)
+            if "failed" not in solver.split("/"):
+                stitched = _restitch_head_and_body(stamped_head, slice_info, base_name, materials)
+                if stitched is not None:
+                    bpy.data.meshes.remove(me)
+                    stitched.name = base_name
+                    return stitched, solver
+
+        # Fallback: run the boolean on the full case mesh inside the scratch scene.
+        res_me, solver = _run_on_mesh(me)
+        res_me.name = base_name
+        return res_me, solver
+    finally:
+        for ob in list(temp_objs):
+            if ob.name in bpy.data.objects:
+                bpy.data.objects.remove(ob)
+        for tm in list(temp_meshes):
+            if tm.name in bpy.data.meshes:
+                bpy.data.meshes.remove(tm)
+        for tool_me, _ in tools:
+            if tool_me.name in bpy.data.meshes:
+                bpy.data.meshes.remove(tool_me)
+        bpy.data.scenes.remove(scratch)
 
 
 def soften(me: bpy.types.Mesh, region, iterations: int = 5, factor: float = 0.5) -> None:

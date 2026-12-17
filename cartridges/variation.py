@@ -752,3 +752,84 @@ def bullet_offset(cp: Copy, r: float, z: float, theta: float) -> float:
     if not cp.bullet_dents or r < 0.05:
         return 0.0
     return _dent_offset(cp.bullet_dents, r, z, theta)
+
+
+def _dent_offsets_grid(dents, r, z, theta):
+    """Vectorized dent offsets (mm) for 1D ring arrays ``(r, z)`` and 1D angle array ``theta``."""
+    import numpy as np
+
+    r_arr = np.asarray(r, dtype=np.float64)
+    z_arr = np.asarray(z, dtype=np.float64)
+    th_arr = np.asarray(theta, dtype=np.float64)
+    off = np.zeros((r_arr.shape[0], th_arr.shape[0]), dtype=np.float64)
+    if not dents or r_arr.shape[0] == 0 or th_arr.shape[0] == 0:
+        return off
+    r_eff = np.maximum(r_arr, 0.5)
+    two_pi = 2.0 * np.pi
+    for d in dents:
+        dz = z_arr - d.z
+        idx = np.nonzero(np.abs(dz) < d.radius)[0]
+        if idx.size == 0:
+            continue
+        dth = (th_arr - d.theta + np.pi) % two_pi - np.pi
+        dist = np.hypot(r_eff[idx, None] * dth[None, :], dz[idx, None])
+        inside = dist < d.radius
+        if not np.any(inside):
+            continue
+        contrib = np.zeros_like(dist)
+        dist_in = dist[inside]
+        if d.sharp:
+            f = 1.0 - dist_in / d.radius
+            contrib[inside] = d.depth * (f * f)
+        else:
+            contrib[inside] = d.depth * (0.5 * (1.0 + np.cos(np.pi * dist_in / d.radius)))
+        off[idx] -= contrib
+    return off
+
+
+def case_offsets_grid(cp: Copy, r, z, theta):
+    """Vectorized radial offsets (mm) for 1D case ring arrays ``(r, z)`` and 1D ``theta``."""
+    import numpy as np
+
+    r_arr = np.asarray(r, dtype=np.float64)
+    z_arr = np.asarray(z, dtype=np.float64)
+    th_arr = np.asarray(theta, dtype=np.float64)
+    out = np.zeros((r_arr.shape[0], th_arr.shape[0]), dtype=np.float64)
+    if r_arr.shape[0] == 0 or th_arr.shape[0] == 0:
+        return out
+    c = cp.case
+
+    rim_mask = np.zeros(r_arr.shape[0], dtype=bool)
+    if cp.rim_dents:
+        rim_mask = (z_arr <= c.rim_thickness + 0.05) & (r_arr > c.rim_dia / 2 - 0.6)
+        if np.any(rim_mask):
+            out[rim_mask] = _dent_offsets_grid(cp.rim_dents, r_arr[rim_mask], z_arr[rim_mask], th_arr)
+
+    lo = (c.groove_top or c.rim_thickness) + 0.3
+    body_mask = (~rim_mask) & (z_arr >= lo) & (r_arr >= 0.55 * c.base_dia / 2)
+    if np.any(body_mask):
+        amp, phase = cp.ovality
+        z_body = z_arr[body_mask]
+        r_body = r_arr[body_mask]
+        if amp != 0.0:
+            w = np.minimum(1.0, (z_body - lo) / max(c.length - lo, 1e-6))
+            out[body_mask] = (amp * w * w)[:, None] * np.cos(2.0 * (th_arr - phase))[None, :]
+        if cp.case_dents:
+            out[body_mask] += _dent_offsets_grid(cp.case_dents, r_body, z_body, th_arr)
+    return out
+
+
+def bullet_offsets_grid(cp: Copy, r, z, theta):
+    """Vectorized radial offsets (mm) for 1D bullet ring arrays ``(r, z)`` and 1D ``theta``."""
+    import numpy as np
+
+    r_arr = np.asarray(r, dtype=np.float64)
+    z_arr = np.asarray(z, dtype=np.float64)
+    th_arr = np.asarray(theta, dtype=np.float64)
+    out = np.zeros((r_arr.shape[0], th_arr.shape[0]), dtype=np.float64)
+    if not cp.bullet_dents or r_arr.shape[0] == 0 or th_arr.shape[0] == 0:
+        return out
+    mask = r_arr >= 0.05
+    if np.any(mask):
+        out[mask] = _dent_offsets_grid(cp.bullet_dents, r_arr[mask], z_arr[mask], th_arr)
+    return out

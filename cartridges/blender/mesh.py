@@ -25,11 +25,69 @@ FINE_STEP = 0.15  # mm, mesh spacing on parts with flat spots or fine scratches
 FLAT_DEPTH = 0.045  # a flat spot's plane sits at most this times its size below the surface
 
 
-def lathe(name: str, profile, segments: int, offset=None) -> bpy.types.Mesh:
+@dataclass(frozen=True)
+class MicroRelief:
+    """Parameters for separable micro relief fused into ``lathe``."""
+
+    amount: float
+    seed: int
+    edges: tuple[float, ...] = ()
+    waves: int = 16
+
+
+def _micro_relief_waves(seed: int, waves: int = 16):
+    """Sample wave parameters ``(m, kz, ph, a)`` in the exact RNG draw order of ``micro_relief``."""
+    rng = np.random.default_rng(seed)
+    m = rng.integers(2, 18, waves) * rng.choice((-1, 1), waves)  # whole waves around the part
+    kz = 2 * np.pi / rng.uniform(1.5, 6.0, waves) * rng.choice((-1, 1), waves)
+    ph = rng.uniform(0, 2 * np.pi, waves)
+    a = rng.uniform(0.4, 1.0, waves)
+    return m, kz, ph, a
+
+
+def _apply_micro_relief_grid(
+    rr: np.ndarray,
+    z_np: np.ndarray,
+    th: np.ndarray,
+    amount: float,
+    seed: int,
+    edges=(),
+    waves: int = 16,
+) -> np.ndarray:
+    """Apply separable micro relief to post-offset radii ``rr`` of shape ``(num_rings, segments)`` (mm)."""
+    if amount <= 0 or rr.size == 0:
+        return rr
+    m, kz, ph, a = _micro_relief_waves(seed, waves)
+    a_norm = a / np.sqrt((a * a).sum() / 2)
+    z_phase = np.outer(z_np, kz) + ph
+    th_m = np.outer(m, th)
+    sin_th = np.sin(th_m) * a_norm[:, None]
+    cos_th = np.cos(th_m) * a_norm[:, None]
+    h = np.cos(z_phase) @ sin_th
+    h += np.sin(z_phase) @ cos_th
+    h *= 0.8
+    np.tanh(h, out=h)
+    h *= 0.5
+    h += 0.5
+    boost = np.zeros(z_np.shape[0], dtype=np.float64)
+    for e in edges:
+        np.maximum(boost, np.exp(-np.abs(z_np - e) / MICRO_FALLOFF), out=boost)
+    ring_scale = -MICRO_AMP * amount * (1.0 + (MICRO_EDGE - 1.0) * boost)
+    h *= ring_scale[:, None]
+    fade = rr / 0.6
+    np.clip(fade, 0.0, 1.0, out=fade)
+    h *= fade
+    h[rr <= 1e-6] = 0.0
+    h += rr
+    return h
+
+
+def lathe(name: str, profile, segments: int, offset=None, relief: MicroRelief | None = None) -> bpy.types.Mesh:
     """Revolve a closed ``(r, z, mat)`` profile (mm) around Z into a watertight mesh (m).
 
     ``offset(r, z, theta) -> (num_rings, segments) mm`` moves non-pole ring vertices radially
-    (dents, out-of-round).
+    (dents, out-of-round). When ``relief`` is given with ``relief.amount > 0``, separable
+    micro relief is applied to the post-offset radii on the ``(num_rings, segments)`` grid.
     """
     n = len(profile)
     r = np.fromiter((p[0] for p in profile), dtype=np.float64, count=n)
@@ -68,6 +126,8 @@ def lathe(name: str, profile, segments: int, offset=None) -> bpy.types.Mesh:
             rr = np.maximum(0.0, r_np[:, None] + off)
         else:
             rr = np.broadcast_to(r_np[:, None], (non_pole_idx.size, segments))
+        if relief is not None and relief.amount > 0:
+            rr = _apply_micro_relief_grid(rr, z_np, th, relief.amount, relief.seed, relief.edges, relief.waves)
         rr_m = rr * MM
         v_idx = (ring_starts[non_pole_idx, None] + np.arange(segments, dtype=np.uint32)[None, :]).ravel()
         verts[v_idx, 0] = (rr_m * cs[None, :]).ravel()
@@ -201,11 +261,7 @@ def micro_relief(me: bpy.types.Mesh, amount: float, seed: int, edges=(), waves: 
     r = np.hypot(co[:, 0], co[:, 1])
     th = np.arctan2(co[:, 1], co[:, 0])
     z = co[:, 2]
-    rng = np.random.default_rng(seed)
-    m = rng.integers(2, 18, waves) * rng.choice((-1, 1), waves)  # whole waves around the part
-    kz = 2 * np.pi / rng.uniform(1.5, 6.0, waves) * rng.choice((-1, 1), waves)
-    ph = rng.uniform(0, 2 * np.pi, waves)
-    a = rng.uniform(0.4, 1.0, waves)
+    m, kz, ph, a = _micro_relief_waves(seed, waves)
     h = np.sin(np.outer(th, m) + np.outer(z, kz) + ph) @ a / np.sqrt((a * a).sum() / 2)
     h = 0.5 + 0.5 * np.tanh(0.8 * h)  # 0-1, pressed in
     boost = np.zeros(n)

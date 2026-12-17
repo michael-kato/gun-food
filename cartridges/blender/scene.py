@@ -159,8 +159,8 @@ def case_mesh(cart, cp: variation.Copy, name: str) -> tuple[bpy.types.Mesh, str]
         bpy.data.objects.remove(tmp)
         finish_shading(me)
         flatten_head(me, region[3] if region else 0.3)
-    case_cavity(me, cp.case, region)
-    edge_attr(me)
+    co, nor = case_cavity(me, cp.case, region)
+    edge_attr(me, co=co, nor=nor)
     me.name = name
     return me, solver
 
@@ -180,8 +180,8 @@ def bullet_mesh(cp: variation.Copy, name: str) -> bpy.types.Mesh:
     if cp.lot and cp.lot.tip != "none" and cp.tip_length > 0:
         me.materials.append(paint_material(cp.lot.tip, cp.lot.tip_rgb))
         paint_tip(me, cp.bullet, cp.tip_length, 2)
-    bullet_cavity(me, cp.bullet)
-    edge_attr(me)
+    co, nor = bullet_cavity(me, cp.bullet)
+    edge_attr(me, co=co, nor=nor)
     return me
 
 
@@ -193,8 +193,8 @@ def primer_mesh(cart, cp: variation.Copy | None = None, name: str | None = None,
     metal = metal or (cp.case.primer_cup if cp else cart.case.primer_cup)
     me = lathe(name or f"{cart.key}.primer.{metal}", profiles.primer_profile(cart.case, strike=strike), PRIMER_SEGMENTS)
     me.materials.append(metal_material(metal))
-    primer_attrs(me, cart.case)
-    edge_attr(me)
+    co, nor = primer_attrs(me, cart.case)
+    edge_attr(me, co=co, nor=nor)
     return me
 
 

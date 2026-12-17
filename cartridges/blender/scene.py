@@ -143,7 +143,7 @@ def case_mesh(cart, cp: variation.Copy, name: str) -> tuple[bpy.types.Mesh, str]
     fine = bool(cp.case_scratches) or any(f.fine for f in cp.case_flats)
     prof = profiles.refine(profiles.case_profile(cp.case, cp.crimp), FINE_STEP if fine else REFINE, outside_only=True)
     segs = _fine_segments(CASE_SEGMENTS, max(c.rim_dia, c.base_dia) / 2) if fine else CASE_SEGMENTS
-    me = lathe(name, prof, segs, offset=lambda r, z, t: variation.case_offset(cp, r, z, t))
+    me = lathe(name, prof, segs, offset=lambda r, z, th: variation.case_offsets_grid(cp, r, z, th))
     edges = (0.0, c.rim_thickness, c.groove_top or c.rim_thickness, c.length)
     micro_relief(me, cp.micro, variation.copy_seed(cp.seed, "micro-case"), edges)
     press_flats(me, cp.case_flats)
@@ -170,7 +170,7 @@ def bullet_mesh(cp: variation.Copy, name: str) -> bpy.types.Mesh:
     z_min = cp.seat_depth if cp.kind == "loaded" else None
     prof = profiles.refine(profiles.bullet_profile(cp.bullet), FINE_STEP if fine else REFINE * 1.2, outside_only=True, z_min=z_min)
     segs = _fine_segments(BULLET_SEGMENTS, cp.bullet.dia / 2) if fine else BULLET_SEGMENTS
-    me = lathe(name, prof, segs, offset=(lambda r, z, t: variation.bullet_offset(cp, r, z, t)) if cp.bullet_dents else None)
+    me = lathe(name, prof, segs, offset=(lambda r, z, th: variation.bullet_offsets_grid(cp, r, z, th)) if cp.bullet_dents else None)
     soft = {"copper": 1.4, "lead": 1.8}.get(cp.bullet.jacket, 1.0)  # plated and bare lead take knocks easily
     micro_relief(me, cp.micro * soft, variation.copy_seed(cp.seed, "micro-bullet"), (0.0, cp.bullet.length))
     press_flats(me, cp.bullet_flats)

@@ -27,45 +27,157 @@ FLAT_DEPTH = 0.045  # a flat spot's plane sits at most this times its size below
 def lathe(name: str, profile, segments: int, offset=None) -> bpy.types.Mesh:
     """Revolve a closed ``(r, z, mat)`` profile (mm) around Z into a watertight mesh (m).
 
-    ``offset(r, z, theta) -> mm`` moves each vertex radially (dents, out-of-round).
+    ``offset(r, z, theta) -> (num_rings, segments) mm`` moves non-pole ring vertices radially
+    (dents, out-of-round).
     """
-    th = [2 * math.pi * k / segments for k in range(segments)]
-    cs, sn = [math.cos(t) for t in th], [math.sin(t) for t in th]
-    verts, rings = [], []
-    for r, z, _ in profile:
-        start = len(verts)
-        if r < 1e-6:
-            verts.append((0.0, 0.0, z * MM))
-            rings.append((start, 1))
-            continue
-        for k in range(segments):
-            rr = max(0.0, r + offset(r, z, th[k])) if offset else r
-            verts.append((rr * MM * cs[k], rr * MM * sn[k], z * MM))
-        rings.append((start, segments))
+    n = len(profile)
+    r = np.fromiter((p[0] for p in profile), dtype=np.float64, count=n)
+    z = np.fromiter((p[1] for p in profile), dtype=np.float64, count=n)
+    mat_arr = np.fromiter((p[2] for p in profile), dtype=np.uint32, count=n)
+
+    is_pole = r < 1e-6
+    ring_counts = np.where(is_pole, 1, segments).astype(np.uint32)
+    ring_starts = np.empty(n, dtype=np.uint32)
+    if n > 0:
+        ring_starts[0] = 0
+        if n > 1:
+            np.cumsum(ring_counts[:-1], out=ring_starts[1:])
+        total_verts = int(ring_starts[-1] + ring_counts[-1])
+    else:
+        total_verts = 0
+
+    th = (2.0 * np.pi / segments) * np.arange(segments, dtype=np.float64)
+    cs = np.cos(th)
+    sn = np.sin(th)
+
+    verts = np.empty((total_verts, 3), dtype=np.float64)
+    pole_idx = np.nonzero(is_pole)[0]
+    if pole_idx.size:
+        p_starts = ring_starts[pole_idx]
+        verts[p_starts, 0] = 0.0
+        verts[p_starts, 1] = 0.0
+        verts[p_starts, 2] = z[pole_idx] * MM
+
+    non_pole_idx = np.nonzero(~is_pole)[0]
+    if non_pole_idx.size:
+        r_np = r[non_pole_idx]
+        z_np = z[non_pole_idx]
+        if offset is not None:
+            off = np.asarray(offset(r_np, z_np, th), dtype=np.float64)
+            rr = np.maximum(0.0, r_np[:, None] + off)
+        else:
+            rr = np.broadcast_to(r_np[:, None], (non_pole_idx.size, segments))
+        rr_m = rr * MM
+        v_idx = (ring_starts[non_pole_idx, None] + np.arange(segments, dtype=np.uint32)[None, :]).ravel()
+        verts[v_idx, 0] = (rr_m * cs[None, :]).ravel()
+        verts[v_idx, 1] = (rr_m * sn[None, :]).ravel()
+        verts[v_idx, 2] = np.repeat(z_np * MM, segments)
 
     # counter-clockwise profiles (in r-z) give outward normals with this winding
-    n = len(profile)
-    area = sum(profile[i][0] * profile[(i + 1) % n][1] - profile[(i + 1) % n][0] * profile[i][1] for i in range(n))
-    flip = area < 0
-    faces, mats = [], []
-    for i in range(n):
-        (a0, an), (b0, bn), mat = rings[i], rings[(i + 1) % n], profile[i][2]
-        if an == 1 and bn == 1:
-            continue
-        for k in range(segments):
-            k2 = (k + 1) % segments
-            if an == 1:
-                f = (a0, b0 + k2, b0 + k)
-            elif bn == 1:
-                f = (a0 + k, a0 + k2, b0)
+    if n > 0:
+        r_next = np.roll(r, -1)
+        z_next = np.roll(z, -1)
+        flip = float(np.sum(r * z_next - r_next * z)) < 0.0
+
+        a0_arr = ring_starts
+        b0_arr = np.roll(ring_starts, -1)
+        an_arr = ring_counts
+        bn_arr = np.roll(ring_counts, -1)
+        valid = ~((an_arr == 1) & (bn_arr == 1))
+
+        a0_v = a0_arr[valid]
+        b0_v = b0_arr[valid]
+        an_v = an_arr[valid]
+        bn_v = bn_arr[valid]
+        mat_v = mat_arr[valid]
+        num_bands = a0_v.size
+    else:
+        flip = False
+        num_bands = 0
+
+    num_polys = num_bands * segments
+    if num_polys > 0:
+        band_poly_len = np.where((an_v == 1) | (bn_v == 1), 3, 4).astype(np.uint32)
+        loop_total = np.repeat(band_poly_len, segments)
+        material_index = np.repeat(mat_v, segments)
+        loop_start = np.empty(num_polys, dtype=np.uint32)
+        loop_start[0] = 0
+        if num_polys > 1:
+            np.cumsum(loop_total[:-1], out=loop_start[1:])
+        total_loops = int(loop_start[-1] + loop_total[-1])
+
+        band_loop_counts = band_poly_len * segments
+        band_loop_starts = np.empty(num_bands, dtype=np.uint32)
+        band_loop_starts[0] = 0
+        if num_bands > 1:
+            np.cumsum(band_loop_counts[:-1], out=band_loop_starts[1:])
+
+        k = np.arange(segments, dtype=np.uint32)
+        k2 = (k + 1) % segments
+        vertex_index = np.empty(total_loops, dtype=np.uint32)
+
+        q_idx = np.nonzero((an_v > 1) & (bn_v > 1))[0]
+        if q_idx.size:
+            qa = a0_v[q_idx, None]
+            qb = b0_v[q_idx, None]
+            quads = np.empty((q_idx.size, segments, 4), dtype=np.uint32)
+            if not flip:
+                quads[:, :, 0] = qa + k
+                quads[:, :, 1] = qa + k2
+                quads[:, :, 2] = qb + k2
+                quads[:, :, 3] = qb + k
             else:
-                f = (a0 + k, a0 + k2, b0 + k2, b0 + k)
-            faces.append(f[::-1] if flip else f)
-            mats.append(mat)
+                quads[:, :, 0] = qb + k
+                quads[:, :, 1] = qb + k2
+                quads[:, :, 2] = qa + k2
+                quads[:, :, 3] = qa + k
+            q_loop_idx = (band_loop_starts[q_idx, None] + np.arange(segments * 4, dtype=np.uint32)[None, :]).ravel()
+            vertex_index[q_loop_idx] = quads.ravel()
+
+        ta_idx = np.nonzero(an_v == 1)[0]
+        if ta_idx.size:
+            ta_a = a0_v[ta_idx, None]
+            ta_b = b0_v[ta_idx, None]
+            tris = np.empty((ta_idx.size, segments, 3), dtype=np.uint32)
+            if not flip:
+                tris[:, :, 0] = ta_a
+                tris[:, :, 1] = ta_b + k2
+                tris[:, :, 2] = ta_b + k
+            else:
+                tris[:, :, 0] = ta_b + k
+                tris[:, :, 1] = ta_b + k2
+                tris[:, :, 2] = ta_a
+            ta_loop_idx = (band_loop_starts[ta_idx, None] + np.arange(segments * 3, dtype=np.uint32)[None, :]).ravel()
+            vertex_index[ta_loop_idx] = tris.ravel()
+
+        tb_idx = np.nonzero(bn_v == 1)[0]
+        if tb_idx.size:
+            tb_a = a0_v[tb_idx, None]
+            tb_b = b0_v[tb_idx, None]
+            tris = np.empty((tb_idx.size, segments, 3), dtype=np.uint32)
+            if not flip:
+                tris[:, :, 0] = tb_a + k
+                tris[:, :, 1] = tb_a + k2
+                tris[:, :, 2] = tb_b
+            else:
+                tris[:, :, 0] = tb_b
+                tris[:, :, 1] = tb_a + k2
+                tris[:, :, 2] = tb_a + k
+            tb_loop_idx = (band_loop_starts[tb_idx, None] + np.arange(segments * 3, dtype=np.uint32)[None, :]).ravel()
+            vertex_index[tb_loop_idx] = tris.ravel()
+
     me = bpy.data.meshes.new(name)
-    me.from_pydata(verts, [], faces)
-    me.polygons.foreach_set("material_index", mats)
-    me.update()
+    if total_verts:
+        me.vertices.add(total_verts)
+        me.vertices.foreach_set("co", verts.astype(np.float32, copy=False).ravel())
+    if num_polys:
+        me.loops.add(total_loops)
+        me.loops.foreach_set("vertex_index", vertex_index)
+        me.polygons.add(num_polys)
+        me.polygons.foreach_set("loop_start", loop_start)
+        me.polygons.foreach_set("loop_total", loop_total)
+        me.polygons.foreach_set("material_index", material_index)
+    me.update(calc_edges=True)
     finish_shading(me)
     return me
 

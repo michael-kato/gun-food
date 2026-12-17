@@ -30,6 +30,7 @@ from .mesh import (
     press_flats,
     primer_attrs,
     scratch_lines,
+    stamp_headstamp,
 )
 
 GAP = 10.0  # mm between groups
@@ -152,11 +153,7 @@ def case_mesh(cart, cp: variation.Copy, name: str) -> tuple[bpy.types.Mesh, str]
     tools, region = headstamp_tools(cart, cp, random.Random(cp.headstamp_seed))
     solver = "none"
     if tools:
-        tmp = bpy.data.objects.new("_case", me)
-        bpy.context.scene.collection.objects.link(tmp)
-        solver = "/".join(sorted({apply_boolean(tmp, tool, op) for tool, op in tools}))
-        me = tmp.data
-        bpy.data.objects.remove(tmp)
+        me, solver = stamp_headstamp(me, tools, region=region, case=c)
         finish_shading(me)
         flatten_head(me, region[3] if region else 0.3)
     case_cavity(me, cp.case, region)

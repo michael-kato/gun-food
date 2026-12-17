@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import random
+from dataclasses import dataclass
 
 import bmesh
 import bpy
@@ -225,22 +226,175 @@ SYMBOL_SHAPES = {
 }
 
 
+@dataclass(frozen=True)
+class _Glyph2D:
+    """Normalized 2D glyph outline at cap=1.0 in the z=0 plane (pure Python/NumPy, safe across reset_scene)."""
+
+    verts_xy: np.ndarray  # shape (N, 2), float64
+    faces: tuple[tuple[int, ...], ...]  # CCW (+Z normal) vertex index tuples
+    boundary_edges: tuple[tuple[int, int], ...]  # directed boundary edges (u, v) with interior on the left
+    area: float
+    width: float
+
+
+_EMPTY_GLYPH_2D = _Glyph2D(np.empty((0, 2), dtype=np.float64), (), (), 0.0, 0.0)
+_DEFAULT_FONT = "default"
+_glyph_2d_cache: dict[tuple[str, str, float], _Glyph2D | None] = {}
+_glyph_resolved_cache: dict[tuple[str, str, float], _Glyph2D] = {}
+_glyph_width_cache: dict[tuple[str, str], float] = {}
+
+
+def _norm_offset_ratio(offset_ratio: float) -> float:
+    return 0.0 if abs(offset_ratio) < 1e-9 else round(float(offset_ratio), 6)
+
+
+def _extract_and_validate_2d(me: bpy.types.Mesh) -> _Glyph2D | None:
+    """Extract a validated normalized 2D outline from a flat font mesh, or None if invalid/self-intersecting."""
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(me)
+        bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=1e-7)
+        if not bm.faces:
+            return None
+        bm.normal_update()
+        # Clean 2D outline: positive area, consistent +Z orientation, no wire/non-manifold edges, no pinched boundary verts.
+        area = 0.0
+        for f in bm.faces:
+            a = f.calc_area()
+            if a <= 1e-12 or f.normal.z <= 0.5:
+                return None
+            area += a
+        for e in bm.edges:
+            if len(e.link_faces) not in (1, 2):
+                return None
+        for v in bm.verts:
+            bdeg = sum(1 for e in v.link_edges if len(e.link_faces) == 1)
+            if bdeg not in (0, 2):
+                return None
+        # Zero 2D self-intersections: check triangulated faces with a BVH.
+        bm_tri = bm.copy()
+        try:
+            bmesh.ops.triangulate(bm_tri, faces=bm_tri.faces[:])
+            bm_tri.faces.ensure_lookup_table()
+            tree = BVHTree.FromBMesh(bm_tri)
+            for a, b in tree.overlap(tree):
+                if a < b and not ({v.index for v in bm_tri.faces[a].verts} & {v.index for v in bm_tri.faces[b].verts}):
+                    return None
+        finally:
+            bm_tri.free()
+        bm.verts.index_update()
+        verts_xy = np.array([(v.co.x, v.co.y) for v in bm.verts], dtype=np.float64)
+        faces = tuple(tuple(v.index for v in f.verts) for f in bm.faces)
+        boundary_edges = tuple(
+            (loop.vert.index, loop.link_loop_next.vert.index)
+            for f in bm.faces
+            for loop in f.loops
+            if len(loop.edge.link_faces) == 1
+        )
+        width = float(verts_xy[:, 0].max() - verts_xy[:, 0].min()) if len(verts_xy) else 0.0
+        return _Glyph2D(verts_xy=verts_xy, faces=faces, boundary_edges=boundary_edges, area=area, width=width)
+    finally:
+        bm.free()
+
+
+def _convert_glyph_2d(ch: str, offset_ratio: float = 0.0, font: str = _DEFAULT_FONT) -> _Glyph2D | None:
+    """Convert one ``(font, ch, offset_ratio)`` into a normalized unit-cap 2D outline without scene depsgraph rebuilds."""
+    cu = bpy.data.curves.new("_glyph", type="FONT")
+    ob = None
+    me = None
+    try:
+        cu.body = ch
+        cu.size = 1.0 / 0.72  # font size is the em; capitals are ~72% of it
+        cu.extrude = 0.0
+        cu.offset = offset_ratio
+        cu.align_x = "CENTER"
+        cu.align_y = "CENTER"
+        ob = bpy.data.objects.new("_glyph", cu)
+        me = bpy.data.meshes.new_from_object(ob)
+        return _extract_and_validate_2d(me)
+    finally:
+        if me is not None:
+            bpy.data.meshes.remove(me)
+        if ob is not None:
+            bpy.data.objects.remove(ob)
+        bpy.data.curves.remove(cu)
+
+
+def _get_glyph_2d(ch: str, offset_ratio: float = 0.0, font: str = _DEFAULT_FONT) -> _Glyph2D:
+    """Cached, validated normalized 2D outline for ``(font, ch, offset_ratio)``, falling back to plain when offset fails."""
+    ratio = _norm_offset_ratio(offset_ratio)
+    key = (font, ch, ratio)
+    cached = _glyph_resolved_cache.get(key)
+    if cached is not None:
+        return cached
+
+    plain_key = (font, ch, 0.0)
+    if plain_key not in _glyph_2d_cache:
+        _glyph_2d_cache[plain_key] = _convert_glyph_2d(ch, 0.0, font)
+    plain = _glyph_2d_cache[plain_key] or _EMPTY_GLYPH_2D
+    _glyph_resolved_cache[plain_key] = plain
+    _glyph_width_cache[(font, ch)] = plain.width
+    if ratio == 0.0:
+        return plain
+
+    if key not in _glyph_2d_cache:
+        _glyph_2d_cache[key] = _convert_glyph_2d(ch, ratio, font)
+    cand = _glyph_2d_cache[key]
+    if cand is not None and plain.area > 0.0:
+        grew_right = (cand.area > plain.area * 1.02) if ratio > 0 else (0.15 * plain.area < cand.area < plain.area * 0.98)
+        if grew_right:
+            _glyph_resolved_cache[key] = cand
+            return cand
+    _glyph_resolved_cache[key] = plain
+    return plain
+
+
+def _glyph_width(ch: str, font: str = _DEFAULT_FONT) -> float:
+    """Cached normalized X advance width at cap=1.0 for ``(font, ch)``."""
+    w = _glyph_width_cache.get((font, ch))
+    if w is None:
+        w = _get_glyph_2d(ch, 0.0, font).width
+    return w
+
+
+def _append_glyph_bmesh(bm: bmesh.types.BMesh, glyph: _Glyph2D, cap: float, depth: float, xf: Matrix | None = None) -> None:
+    """Extrude a cached normalized 2D glyph to ``[-depth/2, +depth/2]`` (scaled by ``cap``) directly into ``bm``."""
+    if not glyph.faces or depth <= 0.0 or cap <= 0.0:
+        return
+    xy = glyph.verts_xy * cap
+    h = depth / 2.0
+    if xf is None:
+        z_col = np.full((len(xy), 1), h, dtype=np.float64)
+        top_pts = np.hstack((xy, z_col))
+        bot_pts = np.hstack((xy, -z_col))
+    else:
+        m = np.asarray(xf, dtype=np.float64)
+        base = xy @ m[:3, :2].T + m[:3, 3]
+        dz = m[:3, 2] * h
+        top_pts = base + dz
+        bot_pts = base - dz
+    vtop = [bm.verts.new(p) for p in top_pts.tolist()]
+    vbot = [bm.verts.new(p) for p in bot_pts.tolist()]
+    for f in glyph.faces:
+        bm.faces.new([vtop[i] for i in f])
+        bm.faces.new([vbot[i] for i in reversed(f)])
+    for u, v in glyph.boundary_edges:
+        bm.faces.new((vbot[u], vbot[v], vtop[v], vtop[u]))
+
+
 def _glyph(ch: str, cap: float, depth: float, offset: float = 0.0) -> bpy.types.Mesh:
     """Extruded text, centred on its advance box. ``offset`` grows (+) or thins (-) the strokes."""
-    cu = bpy.data.curves.new("_glyph", type="FONT")
-    cu.body = ch
-    cu.size = cap / 0.72  # font size is the em; capitals are ~72% of it
-    cu.extrude = depth / 2
-    cu.offset = offset
-    cu.align_x = "CENTER"
-    cu.align_y = "CENTER"
-    ob = bpy.data.objects.new("_glyph", cu)
-    bpy.context.scene.collection.objects.link(ob)
-    dg = bpy.context.evaluated_depsgraph_get()
-    me = bpy.data.meshes.new_from_object(ob.evaluated_get(dg))
-    bpy.data.objects.remove(ob)
-    bpy.data.curves.remove(cu)
-    return me
+    ratio = offset / cap if cap else 0.0
+    glyph = _get_glyph_2d(ch, ratio)
+    bm = bmesh.new()
+    try:
+        _append_glyph_bmesh(bm, glyph, cap, depth)
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+        me = bpy.data.meshes.new("_glyph")
+        bm.to_mesh(me)
+        return me
+    finally:
+        bm.free()
 
 
 def _circle(r, n):
@@ -315,10 +469,7 @@ def _arc_layout(text, radius, cap, at, rng: random.Random, width=1.0, grow=0.0, 
         if ch == " ":
             widths.append(0.45 * cap * width)
             continue
-        me = _glyph(ch, cap, 0.1)
-        xs = [v.co.x for v in me.vertices] or [0.0]
-        widths.append(max(max(xs) - min(xs), 0.3 * cap) * width + 2 * grow)
-        bpy.data.meshes.remove(me)
+        widths.append(max(_glyph_width(ch) * cap, 0.3 * cap) * width + 2 * grow)
     gap = 0.16 * cap * width
     total = sum(widths) + gap * (len(widths) - 1)
     r_in = max(radius - 0.55 * cap, 0.5 * radius)
@@ -389,29 +540,12 @@ def _volume(me) -> float:
     return v
 
 
-_plain_volume: dict = {}
-
-
 def _offset_glyph(ch, cap, depth, offset):
     """``ch`` with its outline grown/thinned by ``offset``, or its plain outline when the
     offset one isn't a clean solid. Offset font outlines fold over themselves at tight
     corners (2, 3, 8, G, M, R, S, ...) and a folded tool silently eats or refills letters
-    in the boolean, so each is checked: closed, no crossing faces, and a volume that grew
-    or shrank the way the offset says."""
-    if not offset:
-        return _glyph(ch, cap, depth)
-    key = (ch, round(cap, 4), round(depth, 4))
-    if key not in _plain_volume:
-        plain = _glyph(ch, cap, depth)
-        _plain_volume[key] = _volume(plain)
-        bpy.data.meshes.remove(plain)
-    me = _glyph(ch, cap, depth, offset)
-    v, v0 = _volume(me), _plain_volume[key]
-    grew_right = (v > v0 * 1.02) if offset > 0 else (0.15 * v0 < v < v0 * 0.98)
-    if grew_right and _is_manifold(me) and crossings(me) == 0:
-        return me
-    bpy.data.meshes.remove(me)
-    return _glyph(ch, cap, depth)
+    in the boolean, so each normalized 2D outline is checked once at cache population."""
+    return _glyph(ch, cap, depth, offset)
 
 
 def _layer(placed, cap, depth, offset, inside, name):
@@ -420,9 +554,14 @@ def _layer(placed, cap, depth, offset, inside, name):
     The layer spans ``depth`` mm through the head face, ``inside`` of it on the case side.
     """
     bm = bmesh.new()
+    offset_ratio = offset / cap if cap else 0.0
     for shape, m, extra in placed:
         d = depth + 2 * abs(extra)
-        me = _offset_glyph(shape, cap, d, offset) if isinstance(shape, str) else _shape_mesh(shape, cap, d, offset)
+        if isinstance(shape, str):
+            glyph = _get_glyph_2d(shape, offset_ratio)
+            _append_glyph_bmesh(bm, glyph, cap, d, Matrix.Translation((0, 0, -extra)) @ m)
+            continue
+        me = _shape_mesh(shape, cap, d, offset)
         if me is None:
             continue
         me.transform(Matrix.Translation((0, 0, -extra)) @ m)
@@ -432,7 +571,7 @@ def _layer(placed, cap, depth, offset, inside, name):
     # mirror) and move it so it cuts into / rises from the head face. Then mm -> metres.
     xf = Matrix.Scale(MM, 4) @ Matrix.Translation((0, 0, inside - depth / 2)) @ Matrix.Rotation(math.pi, 4, "Y")
     bmesh.ops.transform(bm, matrix=xf, verts=bm.verts[:])
-    bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=1e-7)  # font caps and walls come unwelded
+    bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=1e-7)  # weld any coincident vertices
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
     me = bpy.data.meshes.new(name)
     bm.to_mesh(me)

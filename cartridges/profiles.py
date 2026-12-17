@@ -75,12 +75,20 @@ def round_corners(points, seg: int = 5):
     return deduped
 
 
-def refine(profile, max_len: float, outside_only: bool = False):
+def refine(profile, max_len: float, outside_only: bool = False, z_min: float | None = None):
     """Split segments longer than ``max_len`` so surface detail (dents) has vertices to move.
 
     Profiles run counter-clockwise, so outer surfaces are the segments that climb in z;
-    ``outside_only`` refines just those and leaves hidden inner walls coarse.
+    ``outside_only`` refines just those and leaves hidden inner walls coarse. When ``z_min``
+    is given, segments at or below ``z_min`` are left coarse and segments crossing ``z_min``
+    are split there so only the portion above ``z_min`` is subdivided.
     """
+    def _subdivide(ra, za, rb, zb, mat):
+        steps = int(math.hypot(rb - ra, zb - za) / max_len)
+        for k in range(1, steps + 1):
+            t = k / (steps + 1)
+            out.append((ra + (rb - ra) * t, za + (zb - za) * t, mat))
+
     out = []
     n = len(profile)
     for i, (r, z, m) in enumerate(profile):
@@ -90,10 +98,28 @@ def refine(profile, max_len: float, outside_only: bool = False):
             continue  # along the axis
         if outside_only and z2 <= z:
             continue
-        steps = int(math.hypot(r2 - r, z2 - z) / max_len)
-        for k in range(1, steps + 1):
-            t = k / (steps + 1)
-            out.append((r + (r2 - r) * t, z + (z2 - z) * t, m))
+        if z_min is not None:
+            if z <= z_min and z2 <= z_min:
+                continue
+            if z < z_min < z2:
+                if z2 - z_min <= 1e-7:
+                    continue
+                if z_min - z > 1e-7:
+                    t0 = (z_min - z) / (z2 - z)
+                    rs = r + (r2 - r) * t0
+                    out.append((rs, z_min, m))
+                    _subdivide(rs, z_min, r2, z2, m)
+                    continue
+            elif z2 < z_min < z:
+                if z - z_min <= 1e-7:
+                    continue
+                if z_min - z2 > 1e-7:
+                    t0 = (z_min - z) / (z2 - z)
+                    rs = r + (r2 - r) * t0
+                    _subdivide(r, z, rs, z_min, m)
+                    out.append((rs, z_min, m))
+                    continue
+        _subdivide(r, z, r2, z2, m)
     return out
 
 

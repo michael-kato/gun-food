@@ -1396,10 +1396,11 @@ def _arrays(me):
     me.vertices.foreach_get("co", co)
     nor = np.empty(n * 3)
     me.vertex_normals.foreach_get("vector", nor)
-    co, nor = co.reshape(-1, 3) / MM, nor.reshape(-1, 3)
-    r = np.hypot(co[:, 0], co[:, 1])
-    radial = (co[:, 0] * nor[:, 0] + co[:, 1] * nor[:, 1]) / np.maximum(r, 1e-6)
-    return r, co[:, 2], radial, nor[:, 2]
+    co_m, nor = co.reshape(-1, 3), nor.reshape(-1, 3)
+    co_mm = co_m / MM
+    r = np.hypot(co_mm[:, 0], co_mm[:, 1])
+    radial = (co_mm[:, 0] * nor[:, 0] + co_mm[:, 1] * nor[:, 1]) / np.maximum(r, 1e-6)
+    return r, co_mm[:, 2], radial, nor[:, 2], co_m, nor
 
 
 def _store(me, values, name="cavity"):
@@ -1407,7 +1408,7 @@ def _store(me, values, name="cavity"):
     attr.data.foreach_set("value", values.astype(np.float32))
 
 
-def case_cavity(me, case, region) -> None:
+def case_cavity(me, case, region) -> tuple[np.ndarray, np.ndarray]:
     """Bake vertex attributes for the shader.
 
     ``cavity``: where grime and shadow collect (stamp letters, primer gap, groove, inside).
@@ -1415,7 +1416,7 @@ def case_cavity(me, case, region) -> None:
     ``zn``: height along the case, 0 at the head and 1 at the mouth (soot gradients).
     ``anneal``: the band on rifle necks and shoulders that shows annealing colour.
     """
-    r, z, radial, nz = _arrays(me)
+    r, z, radial, nz, co, nor = _arrays(me)
     floor = case.web if case.rimfire else case.pocket_depth + case.web
     inside = (z > floor - 0.2) & ((radial < -0.3) | ((nz > 0.5) & (z < case.length - 1.0) & (r < case.base_dia / 2 - 0.3)))
     _store(me, inside.astype(np.float32), "interior")
@@ -1435,36 +1436,48 @@ def case_cavity(me, case, region) -> None:
         g = case.groove_dia / 2
         cav = np.where((r > g - 0.3) & (r < g + 0.08) & (z > case.rim_thickness) & (z < case.groove_top), np.maximum(cav, 0.35), cav)
     _store(me, cav)
+    return co, nor
 
 
-def edge_attr(me, lo: float = 0.08, hi: float = 0.30) -> None:
+def edge_attr(me, lo: float = 0.08, hi: float = 0.30, co: np.ndarray | None = None, nor: np.ndarray | None = None) -> None:
     """``edge``: 1 on convex edges (rims, mouths, headstamp lips, bullet bases), 0 on smooth
     or concave surfaces. Measured per vertex as how far its neighbours drop below its tangent
     plane, then spread one ring so the wear has some width. Handled edges rub bright, lose
     their dirt and collect the most dings (see materials.py)."""
     n = len(me.vertices)
-    co = np.empty(n * 3)
-    me.vertices.foreach_get("co", co)
-    co = co.reshape(-1, 3)
-    nor = np.empty(n * 3)
-    me.vertex_normals.foreach_get("vector", nor)
-    nor = nor.reshape(-1, 3)
+    if co is None:
+        co = np.empty(n * 3)
+        me.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3)
+    if nor is None:
+        nor = np.empty(n * 3)
+        me.vertex_normals.foreach_get("vector", nor)
+        nor = nor.reshape(-1, 3)
     ev = np.empty(len(me.edges) * 2, dtype=np.int64)
     me.edges.foreach_get("vertices", ev)
     ev = ev.reshape(-1, 2)
-    d = co[ev[:, 1]] - co[ev[:, 0]]
-    ln = np.linalg.norm(d, axis=1)
-    u = d / np.maximum(ln, 1e-12)[:, None]
+    v0, v1 = ev[:, 0], ev[:, 1]
+    x, y, z = co[:, 0], co[:, 1], co[:, 2]
+    dx = x[v1] - x[v0]
+    dy = y[v1] - y[v0]
+    dz = z[v1] - z[v0]
+    ln = np.sqrt(dx * dx + dy * dy + dz * dz)
+    denom = np.maximum(ln, 1e-12)
     ok = ln > 1e-12
+    thresh = max(lo, 0.0)
     conv = np.zeros(n)
-    np.maximum.at(conv, ev[:, 0], np.where(ok, -(nor[ev[:, 0]] * u).sum(1), 0.0))
-    np.maximum.at(conv, ev[:, 1], np.where(ok, (nor[ev[:, 1]] * u).sum(1), 0.0))
+    nx, ny, nz = nor[:, 0], nor[:, 1], nor[:, 2]
+    c0 = -(nx[v0] * dx + ny[v0] * dy + nz[v0] * dz) / denom
+    m0 = ok & (c0 > thresh)
+    if m0.any():
+        np.maximum.at(conv, v0[m0], c0[m0])
+    c1 = (nx[v1] * dx + ny[v1] * dy + nz[v1] * dz) / denom
+    m1 = ok & (c1 > thresh)
+    if m1.any():
+        np.maximum.at(conv, v1[m1], c1[m1])
     e = np.clip((conv - lo) / (hi - lo), 0.0, 1.0)
-    acc, cnt = e.copy(), np.ones(n)
-    np.add.at(acc, ev[:, 0], e[ev[:, 1]])
-    np.add.at(acc, ev[:, 1], e[ev[:, 0]])
-    np.add.at(cnt, ev[:, 0], 1.0)
-    np.add.at(cnt, ev[:, 1], 1.0)
+    acc = e + np.bincount(v0, weights=e[v1], minlength=n) + np.bincount(v1, weights=e[v0], minlength=n)
+    cnt = 1.0 + np.bincount(v0, minlength=n) + np.bincount(v1, minlength=n)
     _store(me, np.maximum(e, acc / cnt), "edge")
 
 
@@ -1488,10 +1501,11 @@ def flatten_head(me, depth: float) -> None:
     attr.data.foreach_set("value", cur | flat)
 
 
-def primer_attrs(me, case) -> None:
+def primer_attrs(me, case) -> tuple[np.ndarray, np.ndarray]:
     """``rn``: radius over the cup radius, so the shader can find the sealant ring at the rim."""
-    r, _, _, _ = _arrays(me)
+    r, _, _, _, co, nor = _arrays(me)
     _store(me, np.clip(r / (case.primer_cup_dia / 2), 0.0, 1.0), "rn")
+    return co, nor
 
 
 def paint_tip(me, bullet, length: float, slot: int) -> None:
@@ -1506,10 +1520,11 @@ def paint_tip(me, bullet, length: float, slot: int) -> None:
     me.polygons.foreach_set("material_index", mats)
 
 
-def bullet_cavity(me, bullet) -> None:
-    r, z, radial, nz = _arrays(me)
+def bullet_cavity(me, bullet) -> tuple[np.ndarray, np.ndarray]:
+    r, z, radial, nz, co, nor = _arrays(me)
     cav = np.zeros(len(r))
     if bullet.cannelure_z is not None:
         w = bullet.cannelure_width / 2
         cav = np.where((np.abs(z - bullet.cannelure_z) < w) & (r < bullet.dia / 2 - 0.03), 0.6, cav)
     _store(me, cav)
+    return co, nor

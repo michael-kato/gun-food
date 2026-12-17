@@ -187,20 +187,29 @@ def scratch_lines(me: bpy.types.Mesh, scratches) -> None:
     th = np.arctan2(co[:, 1], co[:, 0])
     z = co[:, 2]
     outside = nor[:, 0] * np.cos(th) + nor[:, 1] * np.sin(th) > 0.2
-    disp = np.zeros(n)
+    out_idx = np.nonzero(outside)[0]
+    if not len(out_idx):
+        return
+    order = np.argsort(z[out_idx])
+    out_idx = out_idx[order]
+    z_out = z[out_idx]
+    r_out = r[out_idx]
+    th_out = th[out_idx]
+    disp_out = np.zeros(len(out_idx))
     for s in scratches:
         reach = s.length / 2 + s.width + abs(s.bend)
-        idx = np.nonzero(outside & (np.abs(z - s.z) < reach))[0]
-        if not len(idx):
+        lo = int(np.searchsorted(z_out, s.z - reach, side="right"))
+        hi = int(np.searchsorted(z_out, s.z + reach, side="left"))
+        if lo >= hi:
             continue
-        dz = z[idx] - s.z
-        dt = ((th[idx] - s.theta + np.pi) % (2 * np.pi) - np.pi) * r[idx]
+        dz = z_out[lo:hi] - s.z
+        dt = ((th_out[lo:hi] - s.theta + np.pi) % (2 * np.pi) - np.pi) * r_out[lo:hi]
         ca, sa = math.cos(s.angle), math.sin(s.angle)
         x = (dz * ca + dt * sa) / (s.length / 2)  # -1..1 along
         across = (dt * ca - dz * sa) - s.bend * (1 - x * x)
         groove = np.clip(1 - np.abs(across) / s.width, 0.0, 1.0) ** 1.5 * np.sqrt(np.clip(1 - x * x, 0.0, 1.0))
-        disp[idx] = np.maximum(disp[idx], s.depth * groove)
-    co -= nor * disp[:, None]
+        disp_out[lo:hi] = np.maximum(disp_out[lo:hi], s.depth * groove)
+    co[out_idx] -= nor[out_idx] * disp_out[:, None]
     me.vertices.foreach_set("co", (co * MM).ravel())
     me.update()
 

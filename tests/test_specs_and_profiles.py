@@ -3,10 +3,12 @@
 Runs under pytest, or directly: ``python tests/test_specs_and_profiles.py``.
 """
 
+import hashlib
 import math
+import struct
 import sys
 import tempfile
-from dataclasses import replace
+from dataclasses import fields, is_dataclass, replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -331,6 +333,100 @@ def test_specs_md_is_current():
 
     current = gen_specs_md.OUT.read_text(encoding="utf-8")
     assert current == gen_specs_md.generate(), "SPECS.md is out of date: run python tools/gen_specs_md.py"
+
+
+def test_radius_lookup_matches_radius_at():
+    for b in specs.load_bullets().values():
+        prof = profiles.bullet_profile(b)
+        lookup = variation._make_radius_lookup(prof)
+        zs = sorted({p[1] for p in prof})
+        midpoints = [(a + c) / 2 for a, c in zip(zs, zs[1:])]
+        queries = [-1.0, -1e-6] + zs + midpoints + [b.length + 1e-6, b.length + 5.0]
+        for z in queries:
+            assert lookup(z) == variation._radius_at(prof, z), (b.key, z)
+
+    # Empty profile
+    assert variation._make_radius_lookup([])(0.0) == 0.0 == variation._radius_at([], 0.0)
+
+    # Monotonic profile with a horizontal radius step at z=5.0
+    stepped = [(0.0, 0.0, 0), (4.0, 0.0, 0), (4.0, 5.0, 0), (3.0, 5.0, 0), (3.0, 10.0, 0), (0.0, 10.0, 0)]
+    lookup = variation._make_radius_lookup(stepped)
+    for z in (-1.0, 0.0, 2.5, 5.0, 7.5, 10.0, 11.0):
+        assert lookup(z) == variation._radius_at(stepped, z), ("stepped", z)
+    assert lookup(5.0) == 4.0
+
+    # Monotonic profile with a z-gap between outer segments
+    gapped = [(0.0, 0.0, 0), (2.0, 0.0, 0), (2.0, 3.0, 0), (0.0, 3.0, 0), (0.0, 6.0, 0), (2.0, 6.0, 0), (2.0, 9.0, 0), (0.0, 9.0, 0)]
+    lookup = variation._make_radius_lookup(gapped)
+    for z in (-1.0, 0.0, 1.5, 3.0, 4.5, 6.0, 7.5, 9.0, 10.0):
+        assert lookup(z) == variation._radius_at(gapped, z), ("gapped", z)
+    assert lookup(4.5) == 0.0
+
+    # Non-monotonic profile exercising the pre-extracted segment fallback
+    non_monotonic = [(0.0, 0.0, 0), (3.0, 0.0, 0), (4.0, 5.0, 0), (2.5, 3.0, 0), (5.0, 8.0, 0), (0.0, 8.0, 0)]
+    lookup = variation._make_radius_lookup(non_monotonic)
+    for z in (-0.5, 0.0, 1.5, 3.0, 4.0, 5.0, 6.5, 8.0, 9.0):
+        assert lookup(z) == variation._radius_at(non_monotonic, z), ("non_monotonic", z)
+
+
+def _digest_obj(obj, h):
+    if isinstance(obj, float):
+        h.update(b"f" + struct.pack(">d", obj))
+    elif isinstance(obj, bool):
+        h.update(b"b1" if obj else b"b0")
+    elif isinstance(obj, int):
+        h.update(f"i{obj};".encode())
+    elif isinstance(obj, str):
+        b = obj.encode("utf-8")
+        h.update(f"s{len(b)}:".encode() + b)
+    elif isinstance(obj, Path):
+        _digest_obj(obj.name, h)
+    elif obj is None:
+        h.update(b"N")
+    elif isinstance(obj, (list, tuple)):
+        h.update(f"L{len(obj)}:".encode())
+        for item in obj:
+            _digest_obj(item, h)
+    elif isinstance(obj, (set, frozenset)):
+        h.update(f"S{len(obj)}:".encode())
+        for item in sorted(obj):
+            _digest_obj(item, h)
+    elif isinstance(obj, dict):
+        h.update(f"M{len(obj)}:".encode())
+        for k, v in sorted(obj.items()):
+            _digest_obj(k, h)
+            _digest_obj(v, h)
+    elif is_dataclass(obj):
+        h.update(f"D{type(obj).__name__}:".encode())
+        for f in fields(obj):
+            _digest_obj(getattr(obj, f.name), h)
+    else:
+        raise TypeError(type(obj))
+
+
+def test_realize_determinism_and_flats_snapshot():
+    expected = {
+        "223": "cd5c17c96e8a721e",
+        "22LR": "306ef23f95e70bd5",
+        "300blackout": "e08e78e27a7cdd06",
+        "308": "a163f5af5382d33d",
+        "380ACP": "a93ac28b43274735",
+        "40CAL": "fa0e4fb57f1046bc",
+        "45ACP": "ff4df4861af017ab",
+        "762x39": "923a702bda73c096",
+        "9mm": "f87e2953ce166fd9",
+    }
+    for cart in CARTS:
+        h = hashlib.sha256()
+        for kind in ("loaded", "case", "fired", "bullet"):
+            for s in (0, 7, 42):
+                seed = variation.copy_seed(s, cart.key, kind)
+                cp1 = variation.realize(cart, seed, kind)
+                cp2 = variation.realize(cart, seed, kind)
+                assert cp1 == cp2, (cart.key, kind, s)
+                assert cp1.case_flats == cp2.case_flats and cp1.bullet_flats == cp2.bullet_flats
+                _digest_obj(cp1, h)
+        assert h.hexdigest()[:16] == expected[cart.key], (cart.key, h.hexdigest()[:16])
 
 
 if __name__ == "__main__":

@@ -31,6 +31,7 @@ Pure Python, deterministic for a given seed.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import hashlib
 import math
 import random
@@ -602,13 +603,16 @@ def _add_flats(cp: Copy, cart: Cartridge, cond: Condition, rng) -> None:
     handling = 0.05 if cp.lot and cp.lot.pristine and not cond.fired else 0.4 + 0.6 * cp.wear + 0.8 * cp.grime
     lo_r, hi_r = cond.flat_size
 
-    def flat(z, theta, radius=None, tilt=0.2, r_max=hi_r, gentle=1.0):
+    def flat(z, theta, radius=None, tilt=0.2, r_max=hi_r, gentle=1.0, r_scale=1.0, strength_scale=1.0):
         t = rng.random() ** 3  # skewed hard toward the small end
         r = radius or lo_r * (r_max / lo_r) ** t
         t = (r - lo_r) / (hi_r - lo_r)
+        strength = gentle * rng.uniform(0.4, 0.9) * (1 - 0.7 * t)  # the bigger, the gentler
+        if strength_scale != 1.0:
+            strength = strength_scale * strength
         return Flat(
-            z, theta, r,
-            strength=gentle * rng.uniform(0.4, 0.9) * (1 - 0.7 * t),  # the bigger, the gentler
+            z, theta, r * r_scale if r_scale != 1.0 else r,
+            strength=strength,
             aspect=1 + 1.4 * rng.random() ** 2,
             orient=rng.uniform(0, math.pi),
             wobble=tuple((k, rng.uniform(0.0, 0.2), rng.uniform(0, 2 * math.pi)) for k in (2, 3, 5)),
@@ -619,21 +623,41 @@ def _add_flats(cp: Copy, cart: Cartridge, cond: Condition, rng) -> None:
 
     def scatter(out, n, z_range, z_of, surf_r, tilt, r_max=hi_r, gentle=1.0, size=None):
         for _ in range(n):
-            f = flat(z_of(), rng.uniform(0, 2 * math.pi), tilt=tilt, r_max=r_max, gentle=gentle)
-            if size:
-                f = replace(f, radius=f.radius * size(f.z))
+            z = z_of()
+            r_scale = size(z) if size else 1.0
+            f = flat(z, rng.uniform(0, 2 * math.pi), tilt=tilt, r_max=r_max, gentle=gentle, r_scale=r_scale)
             out.append(f)
             if f.radius > 0.5 * hi_r:  # a medium knock leaves a ragged cluster, not one neat oval
                 for _ in range(rng.randint(1, 2)):
                     d, a = f.radius * rng.uniform(0.5, 0.9), rng.uniform(0, 2 * math.pi)
                     z = min(max(f.z + d * math.cos(a), z_range[0]), z_range[1])
-                    sat = flat(z, f.theta + d * math.sin(a) / surf_r, f.radius * rng.uniform(0.35, 0.65), tilt, gentle=gentle)
-                    out.append(replace(sat, strength=0.6 * sat.strength))
+                    out.append(flat(z, f.theta + d * math.sin(a) / surf_r, f.radius * rng.uniform(0.35, 0.65), tilt, gentle=gentle, strength_scale=0.6))
 
     def macro(out, n, z_range, radius):  # broad and barely there: they only bend the reflections
         for _ in range(n):
-            f = flat(rng.uniform(*z_range), rng.uniform(0, 2 * math.pi), rng.uniform(*radius), 0.0)
-            out.append(replace(f, strength=rng.uniform(0.1, 0.25), aspect=1 + 1.5 * rng.random(), cup=0.0, max_depth=rng.uniform(0.008, 0.025), fine=False))
+            z = rng.uniform(*z_range)
+            theta = rng.uniform(0, 2 * math.pi)
+            r = rng.uniform(*radius)
+            rng.random()
+            rng.uniform(0.4, 0.9)
+            rng.random()
+            orient = rng.uniform(0, math.pi)
+            wobble = tuple((k, rng.uniform(0.0, 0.2), rng.uniform(0, 2 * math.pi)) for k in (2, 3, 5))
+            rng.uniform(0.0, 0.4)
+            tilt = rng.uniform(0, 0.0) * (1 - 0.6 * ((r - lo_r) / (hi_r - lo_r)))
+            tilt_dir = rng.uniform(0, 2 * math.pi)
+            out.append(Flat(
+                z, theta, r,
+                strength=rng.uniform(0.1, 0.25),
+                aspect=1 + 1.5 * rng.random(),
+                orient=orient,
+                wobble=wobble,
+                cup=0.0,
+                tilt=tilt,
+                tilt_dir=tilt_dir,
+                max_depth=rng.uniform(0.008, 0.025),
+                fine=False,
+            ))
 
     c = cp.case
     body_k, rim_k = _body_area(c) / REF_BODY, math.pi * c.rim_dia / REF_RIM
@@ -651,8 +675,8 @@ def _add_flats(cp: Copy, cart: Cartridge, cond: Condition, rng) -> None:
     if hi > lo:  # a little more toward the nose, where it meets the magazine lips and the feed ramp
         nose = lambda: lo + (hi - lo) * rng.random() ** 0.7  # noqa: E731
         k = handling * _nose_area(cp) / REF_NOSE
-        prof = bullet_profile(b)
-        size = lambda z: min(1.0, max(0.35, _radius_at(prof, z) / REF_NOSE_RADIUS))  # noqa: E731
+        radius_at = _make_radius_lookup(bullet_profile(b))
+        size = lambda z: min(1.0, max(0.35, radius_at(z) / REF_NOSE_RADIUS))  # noqa: E731
         macro(cp.bullet_flats, _poisson(rng, cond.macro_flats * k * 0.6), (lo, max(lo, hi - 1.0)), (1.8, 3.5))
         scatter(cp.bullet_flats, _poisson(rng, cond.flats * k), (lo, hi), nose, b.dia / 2, 0.35, size=size)
         scatter(cp.bullet_flats, _poisson(rng, cond.speckles * k), (lo, hi), nose, b.dia / 2, 0.15, cond.speckle_size, 0.5, size=size)
@@ -661,8 +685,27 @@ def _add_flats(cp: Copy, cart: Cartridge, cond: Condition, rng) -> None:
         if cp.kind == "loaded":  # keep the round inside SAAMI's loaded length
             cap = min(cap, cp.oal - cart.oal_min - 0.02)
         if cap > 0.02:
-            f = flat(b.length, 0.0, rng.uniform(0.45, 1.0), 0.4)
-            cp.bullet_flats.append(replace(f, strength=rng.uniform(0.7, 1.0), aspect=min(f.aspect, 1.4), cup=0.5 * f.cup, max_depth=cap))
+            r = rng.uniform(0.45, 1.0)
+            rng.random()
+            t = (r - lo_r) / (hi_r - lo_r)
+            rng.uniform(0.4, 0.9)
+            aspect = min(1 + 1.4 * rng.random() ** 2, 1.4)
+            orient = rng.uniform(0, math.pi)
+            wobble = tuple((k, rng.uniform(0.0, 0.2), rng.uniform(0, 2 * math.pi)) for k in (2, 3, 5))
+            cup = 0.5 * rng.uniform(0.0, 0.4)
+            tilt = rng.uniform(0, 0.4) * (1 - 0.6 * t)
+            tilt_dir = rng.uniform(0, 2 * math.pi)
+            cp.bullet_flats.append(Flat(
+                b.length, 0.0, r,
+                strength=rng.uniform(0.7, 1.0),
+                aspect=aspect,
+                orient=orient,
+                wobble=wobble,
+                cup=cup,
+                tilt=tilt,
+                tilt_dir=tilt_dir,
+                max_depth=cap,
+            ))
 
 
 def _add_scratches(cp: Copy, cond: Condition, rng) -> None:
@@ -695,12 +738,75 @@ def _add_scratches(cp: Copy, cond: Condition, rng) -> None:
             cp.bullet_scratches = [scratch((lo, hi)) for _ in range(n)]
 
 
+def _make_radius_lookup(profile):
+    """Pre-index a closed lathe profile for fast outer-radius lookup at height ``z``."""
+    if not profile:
+        return lambda _z: 0.0
+    segs = []
+    monotonic = True
+    prev_z1 = None
+    r0, z0, _ = profile[-1]
+    for r1, z1, _ in profile:
+        if z0 != z1 and (r0 > 0.0 or r1 > 0.0):
+            if z1 < z0 or (prev_z1 is not None and z0 < prev_z1):
+                monotonic = False
+            segs.append((z0, z1, r0, r1))
+            prev_z1 = z1
+        r0, z0 = r1, z1
+    if not segs:
+        return lambda _z: 0.0
+    if monotonic:
+        z0s = [s[0] for s in segs]
+        indexed = [(z0, z1, r0, r1 - r0, z1 - z0) for z0, z1, r0, r1 in segs]
+
+        def lookup(z: float) -> float:
+            idx = bisect_right(z0s, z) - 1
+            if idx < 0:
+                return 0.0
+            z0, z1, r0, dr, dz = indexed[idx]
+            if z > z1:
+                return 0.0
+            val = r0 + dr * (z - z0) / dz
+            best = val if val > 0.0 else 0.0
+            if z == z0 and idx > 0:
+                pz0, pz1, pr0, pdr, pdz = indexed[idx - 1]
+                if pz1 == z:
+                    pval = pr0 + pdr * (z - pz0) / pdz
+                    if pval > best:
+                        best = pval
+            return best
+
+        return lookup
+
+    fallback = [
+        (z0 if z0 < z1 else z1, z1 if z0 < z1 else z0, z0, z1 - z0, r0, r1 - r0)
+        for z0, z1, r0, r1 in segs
+    ]
+
+    def lookup_fallback(z: float) -> float:
+        best = 0.0
+        for zlo, zhi, z0, dz, r0, dr in fallback:
+            if zlo <= z <= zhi:
+                val = r0 + dr * (z - z0) / dz
+                if val > best:
+                    best = val
+        return best
+
+    return lookup_fallback
+
+
 def _radius_at(profile, z: float) -> float:
     """Outer radius (mm) of a closed lathe profile at height ``z``."""
+    if not profile:
+        return 0.0
     best = 0.0
-    for (r0, z0, _), (r1, z1, _) in zip(profile, profile[1:] + profile[:1]):
-        if z0 != z1 and min(z0, z1) <= z <= max(z0, z1):
-            best = max(best, r0 + (r1 - r0) * (z - z0) / (z1 - z0))
+    r0, z0, _ = profile[-1]
+    for r1, z1, _ in profile:
+        if z0 != z1 and (z0 <= z <= z1 if z0 < z1 else z1 <= z <= z0):
+            val = r0 + (r1 - r0) * (z - z0) / (z1 - z0)
+            if val > best:
+                best = val
+        r0, z0 = r1, z1
     return best
 
 

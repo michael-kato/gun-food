@@ -118,6 +118,8 @@ def press_flats(me: bpy.types.Mesh, flats) -> None:
     if not flats:
         return
     n = len(me.vertices)
+    if not n:
+        return
     co = np.empty(n * 3)
     me.vertices.foreach_get("co", co)
     co = co.reshape(-1, 3) / MM
@@ -128,12 +130,50 @@ def press_flats(me: bpy.types.Mesh, flats) -> None:
     th = np.arctan2(co[:, 1], co[:, 0])
     outward = nor[:, 0] * np.cos(th) + nor[:, 1] * np.sin(th) > 0.2
     ztop = co[:, 2].max()
+    z0 = co[:, 2].copy()
+    order = np.argsort(z0, kind="mergesort")
+    z_sorted = z0[order]
+    nor_sorted = nor[order]
+    out_idx = np.nonzero(outward)[0]
+    out_order = out_idx[np.argsort(z0[out_idx], kind="mergesort")]
+    z_out = z0[out_order]
+    r_out = r[out_order]
+    r_clip_out = np.maximum(r_out, 0.5)
+    th_out = th[out_order]
+    r_max = float(r_out.max()) if len(out_order) else 0.0
+    z_slack = 0.0
     for f in flats:
         if f.z >= ztop - 0.05:  # a flattened tip
-            i = int(np.argmax(co[:, 2]))
+            lo = int(np.searchsorted(z_sorted, ztop - 2.0 * z_slack - 1e-6, side="left"))
+            sub = order[lo:]
+            zs = co[sub, 2]
+            i = int(sub[zs == zs.max()].min())
+        elif not len(out_order):
+            i = 0
         else:  # the outside vertex nearest (z, theta)
-            arc = np.abs((th - f.theta + np.pi) % (2 * np.pi) - np.pi) * np.maximum(r, 0.5)
-            i = int(np.argmax(np.where(outward, r - 5.0 * (np.abs(co[:, 2] - f.z) + arc), -np.inf)))
+            w = 0.5 + z_slack
+            lo = int(np.searchsorted(z_out, f.z - w, side="left"))
+            hi = int(np.searchsorted(z_out, f.z + w, side="right"))
+            if lo == hi:
+                lo, hi = 0, len(out_order)
+                sub = out_order
+                arc = np.abs((th_out - f.theta + np.pi) % (2 * np.pi) - np.pi) * r_clip_out
+                scores = r_out - 5.0 * (np.abs(co[sub, 2] - f.z) + arc)
+                best_score = float(scores.max())
+            else:
+                sub = out_order[lo:hi]
+                arc = np.abs((th_out[lo:hi] - f.theta + np.pi) % (2 * np.pi) - np.pi) * r_clip_out[lo:hi]
+                scores = r_out[lo:hi] - 5.0 * (np.abs(co[sub, 2] - f.z) + arc)
+                best_score = float(scores.max())
+                req_w = z_slack + max(0.0, (r_max - best_score) / 5.0) + 1e-6
+                if req_w > w:
+                    lo = int(np.searchsorted(z_out, f.z - req_w, side="left"))
+                    hi = int(np.searchsorted(z_out, f.z + req_w, side="right"))
+                    sub = out_order[lo:hi]
+                    arc = np.abs((th_out[lo:hi] - f.theta + np.pi) % (2 * np.pi) - np.pi) * r_clip_out[lo:hi]
+                    scores = r_out[lo:hi] - 5.0 * (np.abs(co[sub, 2] - f.z) + arc)
+                    best_score = float(scores.max())
+            i = int(sub[scores == best_score].min())
         c, n0 = co[i].copy(), nor[i] / max(np.linalg.norm(nor[i]), 1e-9)
         side = np.array([math.cos(f.tilt_dir), math.sin(f.tilt_dir), 0.0])
         t = np.cross(n0, side if abs(n0 @ side) < 0.9 else np.array([0.0, 0.0, 1.0]))
@@ -144,11 +184,18 @@ def press_flats(me: bpy.types.Mesh, flats) -> None:
             e1 = np.cross(nrm, np.array([1.0, 0.0, 0.0]))
         e1 /= np.linalg.norm(e1)
         e2 = np.cross(nrm, e1)
-        rel = co - c
-        cand = np.nonzero((np.einsum("ij,ij->i", rel, rel) < (1.25 * f.radius) ** 2) & (nor @ nrm > 0.6))[0]
-        if not len(cand):
+        half_z = 1.25 * f.radius + z_slack + 1e-6
+        lo = int(np.searchsorted(z_sorted, c[2] - half_z, side="left"))
+        hi = int(np.searchsorted(z_sorted, c[2] + half_z, side="right"))
+        band = order[lo:hi]
+        if not len(band):
             continue
-        rel = rel[cand]
+        rel_band = co[band] - c
+        mask = (np.einsum("ij,ij->i", rel_band, rel_band) < (1.25 * f.radius) ** 2) & (nor_sorted[lo:hi] @ nrm > 0.6)
+        if not mask.any():
+            continue
+        cand = band[mask]
+        rel = rel_band[mask]
         along = rel @ nrm
         x, y = rel @ e1, rel @ e2
         co_, so_ = math.cos(f.orient), math.sin(f.orient)
@@ -165,6 +212,7 @@ def press_flats(me: bpy.types.Mesh, flats) -> None:
         u = np.clip((1.0 - s) / 0.35, 0.0, 1.0)
         disp = f.strength * (h + dish) * u * u * (3 - 2 * u)
         co[cand] -= np.outer(disp, nrm)
+        z_slack = max(z_slack, float(np.abs(co[cand, 2] - z0[cand]).max()))
     me.vertices.foreach_set("co", (co * MM).ravel())
     me.update()
 

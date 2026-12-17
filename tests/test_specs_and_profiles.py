@@ -445,7 +445,8 @@ def test_radius_lookup_matches_radius_at():
 
 def _digest_obj(obj, h):
     if isinstance(obj, float):
-        h.update(b"f" + struct.pack(">d", obj))
+        # Round to 12 significant digits so libm 1-ULP differences (glibc vs ucrt) stay portable.
+        h.update(f"f{obj:.12g};".encode())
     elif isinstance(obj, bool):
         h.update(b"b1" if obj else b"b0")
     elif isinstance(obj, int):
@@ -480,15 +481,15 @@ def _digest_obj(obj, h):
 
 def test_realize_determinism_and_flats_snapshot():
     expected = {
-        "223": "cd5c17c96e8a721e",
-        "22LR": "306ef23f95e70bd5",
-        "300blackout": "e08e78e27a7cdd06",
-        "308": "a163f5af5382d33d",
-        "380ACP": "a93ac28b43274735",
-        "40CAL": "fa0e4fb57f1046bc",
-        "45ACP": "ff4df4861af017ab",
-        "762x39": "923a702bda73c096",
-        "9mm": "f87e2953ce166fd9",
+        "223": "e0a6971c6b69967e",
+        "22LR": "050865ce08c6d6a8",
+        "300blackout": "7149de3c84066123",
+        "308": "41cf7d864c304ea9",
+        "380ACP": "56c4fafe7813bb1a",
+        "40CAL": "3575d2fa33a2d15a",
+        "45ACP": "b1fb5b242bb639c7",
+        "762x39": "0adc0a1e64b7d661",
+        "9mm": "e309c710574b20ea",
     }
     for cart in CARTS:
         h = hashlib.sha256()

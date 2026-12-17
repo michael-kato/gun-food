@@ -77,6 +77,80 @@ def test_nominal_bullet_profiles_match_specs():
         assert _close(2 * max(p[0] for p in pts), cart.bullet.dia), cart.key
 
 
+def test_refine_z_min_edge_cases():
+    # z_min=None matches default behaviour
+    prof = profiles.bullet_profile(CARTS[0].bullet)
+    assert profiles.refine(prof, 0.25, outside_only=True, z_min=None) == profiles.refine(prof, 0.25, outside_only=True)
+    assert profiles.refine(prof, 0.25, outside_only=False, z_min=None) == profiles.refine(prof, 0.25, outside_only=False)
+
+    # segments wholly at or below z_min are left unsubdivided while keeping original vertices
+    box = [(0.0, 0.0, 0), (4.0, 0.0, 0), (4.0, 5.0, 0), (0.0, 5.0, 0)]
+    assert profiles.refine(box, 0.5, outside_only=False, z_min=5.0) == box
+    assert profiles.refine(box, 0.5, outside_only=True, z_min=10.0) == box
+
+    # sloped ascending segment crossing z_min: single boundary vertex at z_min, subdivide only above
+    cone = [(0.0, 0.0, 0), (2.0, 0.0, 0), (4.0, 10.0, 1), (0.0, 10.0, 0)]
+    ref = profiles.refine(cone, 1.0, outside_only=True, z_min=5.0)
+    _assert_simple_loop(ref, "ascending crossing")
+    for orig in cone:
+        assert orig in ref
+    between_below = [p for p in ref if 0.0 < p[1] < 5.0 - 1e-7]
+    assert not between_below, f"unexpected vertices below z_min: {between_below}"
+    at_split = [p for p in ref if _close(p[1], 5.0, 1e-9)]
+    assert len(at_split) == 1 and _close(at_split[0][0], 3.0, 1e-9) and at_split[0][2] == 0
+    above = [p for p in ref if p[1] >= 5.0 - 1e-9 and p[0] > 0.0]
+    assert all(math.hypot(b[0] - a[0], b[1] - a[1]) <= 1.0 + 1e-9 for a, b in zip(above, above[1:]))
+
+    # descending segment crossing z_min when outside_only=False: subdivide only above z_min
+    ring = [(2.0, 2.0, 0), (4.0, 2.0, 0), (4.0, 10.0, 0), (2.0, 10.0, 1)]
+    ref_desc = profiles.refine(ring, 1.0, outside_only=False, z_min=6.0)
+    _assert_simple_loop(ref_desc, "descending crossing")
+    for orig in ring:
+        assert orig in ref_desc
+    i_top = ref_desc.index((2.0, 10.0, 1))
+    desc_seg = ref_desc[i_top:] + [ref_desc[0]]
+    assert all(a[1] > b[1] for a, b in zip(desc_seg, desc_seg[1:])), "descending z must be strictly decreasing"
+    desc_split = [p for p in desc_seg if _close(p[1], 6.0, 1e-9)]
+    assert len(desc_split) == 1 and _close(desc_split[0][0], 2.0, 1e-9) and desc_split[0][2] == 1
+    assert not [p for p in desc_seg if 2.0 + 1e-7 < p[1] < 6.0 - 1e-7]
+    desc_above = [p for p in desc_seg if p[1] >= 6.0 - 1e-9]
+    assert all(math.hypot(b[0] - a[0], b[1] - a[1]) <= 1.0 + 1e-9 for a, b in zip(desc_above, desc_above[1:]))
+
+    # duplicate-vertex avoidance when z_min is within 1e-7 mm of either endpoint
+    for z_min in (2.0 + 5e-8, 2.0 - 5e-8, 10.0 - 5e-8, 10.0 + 5e-8):
+        for outside_only in (True, False):
+            pts = profiles.refine(ring, 0.5, outside_only=outside_only, z_min=z_min)
+            _assert_simple_loop(pts, f"near-endpoint z_min={z_min}")
+            for a, b in zip(pts, pts[1:] + pts[:1]):
+                assert math.hypot(b[0] - a[0], b[1] - a[1]) > 1e-7, f"degenerate segment near z_min={z_min}: {a} -> {b}"
+
+
+def test_refine_bullet_above_seat_depth():
+    total_before = 0
+    total_after = 0
+    for cart in CARTS:
+        cp = variation.realize(cart, variation.copy_seed(1, cart.key, "loaded", 0), "loaded")
+        base = profiles.bullet_profile(cp.bullet)
+        full = profiles.refine(base, 0.15, outside_only=True)
+        clipped = profiles.refine(base, 0.15, outside_only=True, z_min=cp.seat_depth)
+
+        _assert_simple_loop(clipped, f"{cart.key} refined bullet")
+        assert _close(max(p[1] for p in clipped), cp.bullet.length), cart.key
+        assert _close(min(p[1] for p in clipped), 0.0), cart.key
+        assert _close(2 * max(p[0] for p in clipped), cp.bullet.dia), cart.key
+        for a, b in zip(clipped, clipped[1:] + clipped[:1]):
+            assert math.hypot(b[0] - a[0], b[1] - a[1]) > 1e-7, f"{cart.key}: degenerate ring {a} -> {b}"
+        for orig in base:
+            assert orig in clipped, f"{cart.key}: missing original vertex {orig}"
+
+        seated_before = sum(1 for p in full if p[1] < cp.seat_depth)
+        seated_after = sum(1 for p in clipped if p[1] < cp.seat_depth)
+        total_before += seated_before
+        total_after += seated_after
+        assert seated_after < seated_before * 0.35, f"{cart.key}: seated vertices {seated_before} -> {seated_after}"
+    assert 1.0 - total_after / total_before > 0.75, f"overall seated vertex reduction {1.0 - total_after / total_before:.1%} <= 75%"
+
+
 def test_round_tips_are_round():
     for b in specs.load_bullets().values():
         if b.tip != "round":

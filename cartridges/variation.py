@@ -272,7 +272,7 @@ class Dent:
     sharp: bool = False  # a ding: steep walls, pointed bottom (a dent is a smooth dish)
 
 
-@dataclass(frozen=True)
+@dataclass(slots=True)
 class Flat:
     """A flat, or slightly dished, spot pressed in by something hard: a magazine lip, the feed
     ramp, the extractor, a bench, the next round in a bin. Inside a footprint (a stretched
@@ -293,7 +293,7 @@ class Flat:
     fine: bool = True  # needs the fine mesh (the broad, gentle ones don't)
 
 
-@dataclass(frozen=True)
+@dataclass(slots=True)
 class Scratch:
     """A tiny scratch pressed into the surface (boxes, magazines, other rounds, the range
     floor): a shallow groove along a short, slightly bent path (see ``mesh.scratch_lines``)."""
@@ -596,6 +596,157 @@ def realize(
     return cp
 
 
+def _scatter_flats(
+    out: list[Flat],
+    n: int,
+    z_lo: float,
+    z_hi: float,
+    surf_r: float,
+    tilt: float,
+    lo_r: float,
+    hi_r: float,
+    r_max: float,
+    gentle: float,
+    rng,
+    z_pow: float = 1.0,
+    radius_at=None,
+) -> None:
+    if n <= 0:
+        return
+    append = out.append
+    rand = rng.random
+    randint = rng.randint
+    flat_cls = Flat
+    pi = math.pi
+    two_pi = 2.0 * pi
+    cos = math.cos
+    sin = math.sin
+    z_span = z_hi - z_lo
+    span_r = hi_r - lo_r
+    half_hi_r = 0.5 * hi_r
+    r_ratio = r_max / lo_r
+    s_span = 0.9 - 0.4
+    d_span = 0.9 - 0.5
+    cr_span = 0.65 - 0.35
+    inv_ref_nose = REF_NOSE_RADIUS
+    for _ in range(n):
+        z = z_lo + z_span * (rand() if z_pow == 1.0 else rand() ** z_pow)
+        if radius_at is not None:
+            r_scale = radius_at(z) / inv_ref_nose
+            if r_scale < 0.35:
+                r_scale = 0.35
+            elif r_scale > 1.0:
+                r_scale = 1.0
+        else:
+            r_scale = 1.0
+        theta = two_pi * rand()
+        r = lo_r * r_ratio ** (rand() ** 3)  # skewed hard toward the small end
+        t = (r - lo_r) / span_r
+        strength = gentle * (0.4 + s_span * rand()) * (1 - 0.7 * t)  # the bigger, the gentler
+        f_rad = r * r_scale if r_scale != 1.0 else r
+        append(flat_cls(
+            z,
+            theta,
+            f_rad,
+            strength,
+            1 + 1.4 * rand() ** 2,
+            pi * rand(),
+            (
+                (2, 0.2 * rand(), two_pi * rand()),
+                (3, 0.2 * rand(), two_pi * rand()),
+                (5, 0.2 * rand(), two_pi * rand()),
+            ),
+            0.4 * rand(),
+            (tilt * rand()) * (1 - 0.6 * t),  # small knocks glance: tiny tilted facets that catch the light
+            two_pi * rand(),
+        ))
+        if f_rad > half_hi_r:  # a medium knock leaves a ragged cluster, not one neat oval
+            for _ in range(randint(1, 2)):
+                d = f_rad * (0.5 + d_span * rand())
+                a = two_pi * rand()
+                cz = z + d * cos(a)
+                if cz < z_lo:
+                    cz = z_lo
+                elif cz > z_hi:
+                    cz = z_hi
+                cr = f_rad * (0.35 + cr_span * rand())
+                rand()  # preserve RNG stream from unused t = rng.random() ** 3
+                ct = (cr - lo_r) / span_r
+                c_strength = 0.6 * (gentle * (0.4 + s_span * rand()) * (1 - 0.7 * ct))
+                append(flat_cls(
+                    cz,
+                    theta + d * sin(a) / surf_r,
+                    cr,
+                    c_strength,
+                    1 + 1.4 * rand() ** 2,
+                    pi * rand(),
+                    (
+                        (2, 0.2 * rand(), two_pi * rand()),
+                        (3, 0.2 * rand(), two_pi * rand()),
+                        (5, 0.2 * rand(), two_pi * rand()),
+                    ),
+                    0.4 * rand(),
+                    (tilt * rand()) * (1 - 0.6 * ct),
+                    two_pi * rand(),
+                ))
+
+
+def _macro_flats(
+    out: list[Flat],
+    n: int,
+    z_lo: float,
+    z_hi: float,
+    r_lo: float,
+    r_hi: float,
+    lo_r: float,
+    hi_r: float,
+    rng,
+) -> None:
+    """Broad and barely there: they only bend the reflections."""
+    if n <= 0:
+        return
+    append = out.append
+    rand = rng.random
+    flat_cls = Flat
+    pi = math.pi
+    two_pi = 2.0 * pi
+    z_span = z_hi - z_lo
+    r_span = r_hi - r_lo
+    span_r = hi_r - lo_r
+    st_span = 0.25 - 0.1
+    md_span = 0.025 - 0.008
+    for _ in range(n):
+        z = z_lo + z_span * rand()
+        theta = two_pi * rand()
+        r = r_lo + r_span * rand()
+        rand()
+        rand()
+        rand()
+        orient = pi * rand()
+        wobble = (
+            (2, 0.2 * rand(), two_pi * rand()),
+            (3, 0.2 * rand(), two_pi * rand()),
+            (5, 0.2 * rand(), two_pi * rand()),
+        )
+        rand()
+        tilt = (0.0 * rand()) * (1 - 0.6 * ((r - lo_r) / span_r))
+        tilt_dir = two_pi * rand()
+        append(flat_cls(
+            z,
+            theta,
+            r,
+            0.1 + st_span * rand(),
+            1 + 1.5 * rand(),
+            orient,
+            wobble,
+            0.0,
+            tilt,
+            tilt_dir,
+            0.008 + md_span * rand(),
+            False,
+        ))
+
+
 def _add_flats(cp: Copy, cart: Cartridge, cond: Condition, rng) -> None:
     """Flat spots on the rim's edge and the exposed bullet nose: a great many tiny ones and the
     odd medium one (a cluster of two or three), more on a well-handled copy; and a few broad,
@@ -603,109 +754,99 @@ def _add_flats(cp: Copy, cart: Cartridge, cond: Condition, rng) -> None:
     handling = 0.05 if cp.lot and cp.lot.pristine and not cond.fired else 0.4 + 0.6 * cp.wear + 0.8 * cp.grime
     lo_r, hi_r = cond.flat_size
 
-    def flat(z, theta, radius=None, tilt=0.2, r_max=hi_r, gentle=1.0, r_scale=1.0, strength_scale=1.0):
-        t = rng.random() ** 3  # skewed hard toward the small end
-        r = radius or lo_r * (r_max / lo_r) ** t
-        t = (r - lo_r) / (hi_r - lo_r)
-        strength = gentle * rng.uniform(0.4, 0.9) * (1 - 0.7 * t)  # the bigger, the gentler
-        if strength_scale != 1.0:
-            strength = strength_scale * strength
-        return Flat(
-            z, theta, r * r_scale if r_scale != 1.0 else r,
-            strength=strength,
-            aspect=1 + 1.4 * rng.random() ** 2,
-            orient=rng.uniform(0, math.pi),
-            wobble=tuple((k, rng.uniform(0.0, 0.2), rng.uniform(0, 2 * math.pi)) for k in (2, 3, 5)),
-            cup=rng.uniform(0.0, 0.4),
-            tilt=rng.uniform(0, tilt) * (1 - 0.6 * t),  # small knocks glance: tiny tilted facets that catch the light
-            tilt_dir=rng.uniform(0, 2 * math.pi),
-        )
-
-    def scatter(out, n, z_range, z_of, surf_r, tilt, r_max=hi_r, gentle=1.0, size=None):
-        for _ in range(n):
-            z = z_of()
-            r_scale = size(z) if size else 1.0
-            f = flat(z, rng.uniform(0, 2 * math.pi), tilt=tilt, r_max=r_max, gentle=gentle, r_scale=r_scale)
-            out.append(f)
-            if f.radius > 0.5 * hi_r:  # a medium knock leaves a ragged cluster, not one neat oval
-                for _ in range(rng.randint(1, 2)):
-                    d, a = f.radius * rng.uniform(0.5, 0.9), rng.uniform(0, 2 * math.pi)
-                    z = min(max(f.z + d * math.cos(a), z_range[0]), z_range[1])
-                    out.append(flat(z, f.theta + d * math.sin(a) / surf_r, f.radius * rng.uniform(0.35, 0.65), tilt, gentle=gentle, strength_scale=0.6))
-
-    def macro(out, n, z_range, radius):  # broad and barely there: they only bend the reflections
-        for _ in range(n):
-            z = rng.uniform(*z_range)
-            theta = rng.uniform(0, 2 * math.pi)
-            r = rng.uniform(*radius)
-            rng.random()
-            rng.uniform(0.4, 0.9)
-            rng.random()
-            orient = rng.uniform(0, math.pi)
-            wobble = tuple((k, rng.uniform(0.0, 0.2), rng.uniform(0, 2 * math.pi)) for k in (2, 3, 5))
-            rng.uniform(0.0, 0.4)
-            tilt = rng.uniform(0, 0.0) * (1 - 0.6 * ((r - lo_r) / (hi_r - lo_r)))
-            tilt_dir = rng.uniform(0, 2 * math.pi)
-            out.append(Flat(
-                z, theta, r,
-                strength=rng.uniform(0.1, 0.25),
-                aspect=1 + 1.5 * rng.random(),
-                orient=orient,
-                wobble=wobble,
-                cup=0.0,
-                tilt=tilt,
-                tilt_dir=tilt_dir,
-                max_depth=rng.uniform(0.008, 0.025),
-                fine=False,
-            ))
-
     c = cp.case
     body_k, rim_k = _body_area(c) / REF_BODY, math.pi * c.rim_dia / REF_RIM
-    body = ((c.groove_top or c.rim_thickness) + 1.0, c.length - 1.0)
-    macro(cp.case_flats, _poisson(rng, cond.macro_flats * handling * body_k), body, (2.0, 4.5))
-    rim = (0.25 * c.rim_thickness, 0.75 * c.rim_thickness)
+    body_lo, body_hi = (c.groove_top or c.rim_thickness) + 1.0, c.length - 1.0
+    _macro_flats(cp.case_flats, _poisson(rng, cond.macro_flats * handling * body_k), body_lo, body_hi, 2.0, 4.5, lo_r, hi_r, rng)
+    rim_lo, rim_hi = 0.25 * c.rim_thickness, 0.75 * c.rim_thickness
     rim_r = min(hi_r, 0.6 * c.rim_thickness + 0.4)
-    scatter(cp.case_flats, _poisson(rng, cond.rim_flats * handling * rim_k), rim, lambda: rng.uniform(*rim), c.rim_dia / 2, 0.25, rim_r)
-    scatter(cp.case_flats, _poisson(rng, cond.rim_speckles * handling * rim_k), rim, lambda: rng.uniform(*rim), c.rim_dia / 2, 0.15, min(rim_r, cond.speckle_size), 0.5)
+    rim_surf_r = c.rim_dia / 2
+    _scatter_flats(cp.case_flats, _poisson(rng, cond.rim_flats * handling * rim_k), rim_lo, rim_hi, rim_surf_r, 0.25, lo_r, hi_r, rim_r, 1.0, rng)
+    _scatter_flats(cp.case_flats, _poisson(rng, cond.rim_speckles * handling * rim_k), rim_lo, rim_hi, rim_surf_r, 0.15, lo_r, hi_r, min(rim_r, cond.speckle_size), 0.5, rng)
     if cp.kind not in ("loaded", "bullet"):
         return
     b = cp.bullet
     lo = (cp.seat_depth if cp.kind == "loaded" else 0.0) + 0.5
     hi = b.length - 1.2  # off the tip's dome (a flattened tip is its own kind, below)
     if hi > lo:  # a little more toward the nose, where it meets the magazine lips and the feed ramp
-        nose = lambda: lo + (hi - lo) * rng.random() ** 0.7  # noqa: E731
         k = handling * _nose_area(cp) / REF_NOSE
         radius_at = _make_radius_lookup(bullet_profile(b))
-        size = lambda z: min(1.0, max(0.35, radius_at(z) / REF_NOSE_RADIUS))  # noqa: E731
-        macro(cp.bullet_flats, _poisson(rng, cond.macro_flats * k * 0.6), (lo, max(lo, hi - 1.0)), (1.8, 3.5))
-        scatter(cp.bullet_flats, _poisson(rng, cond.flats * k), (lo, hi), nose, b.dia / 2, 0.35, size=size)
-        scatter(cp.bullet_flats, _poisson(rng, cond.speckles * k), (lo, hi), nose, b.dia / 2, 0.15, cond.speckle_size, 0.5, size=size)
-    if rng.random() < cond.tip_flat_chance * min(1.0, handling):
+        bullet_surf_r = b.dia / 2
+        _macro_flats(cp.bullet_flats, _poisson(rng, cond.macro_flats * k * 0.6), lo, max(lo, hi - 1.0), 1.8, 3.5, lo_r, hi_r, rng)
+        _scatter_flats(cp.bullet_flats, _poisson(rng, cond.flats * k), lo, hi, bullet_surf_r, 0.35, lo_r, hi_r, hi_r, 1.0, rng, z_pow=0.7, radius_at=radius_at)
+        _scatter_flats(cp.bullet_flats, _poisson(rng, cond.speckles * k), lo, hi, bullet_surf_r, 0.15, lo_r, hi_r, cond.speckle_size, 0.5, rng, z_pow=0.7, radius_at=radius_at)
+    rand = rng.random
+    if rand() < cond.tip_flat_chance * min(1.0, handling):
         cap = 0.15
         if cp.kind == "loaded":  # keep the round inside SAAMI's loaded length
             cap = min(cap, cp.oal - cart.oal_min - 0.02)
         if cap > 0.02:
-            r = rng.uniform(0.45, 1.0)
-            rng.random()
+            pi = math.pi
+            two_pi = 2.0 * pi
+            r = 0.45 + (1.0 - 0.45) * rand()
+            rand()
             t = (r - lo_r) / (hi_r - lo_r)
-            rng.uniform(0.4, 0.9)
-            aspect = min(1 + 1.4 * rng.random() ** 2, 1.4)
-            orient = rng.uniform(0, math.pi)
-            wobble = tuple((k, rng.uniform(0.0, 0.2), rng.uniform(0, 2 * math.pi)) for k in (2, 3, 5))
-            cup = 0.5 * rng.uniform(0.0, 0.4)
-            tilt = rng.uniform(0, 0.4) * (1 - 0.6 * t)
-            tilt_dir = rng.uniform(0, 2 * math.pi)
+            rand()
+            aspect = min(1 + 1.4 * rand() ** 2, 1.4)
+            orient = pi * rand()
+            wobble = (
+                (2, 0.2 * rand(), two_pi * rand()),
+                (3, 0.2 * rand(), two_pi * rand()),
+                (5, 0.2 * rand(), two_pi * rand()),
+            )
+            cup = 0.5 * (0.4 * rand())
+            tilt = (0.4 * rand()) * (1 - 0.6 * t)
+            tilt_dir = two_pi * rand()
             cp.bullet_flats.append(Flat(
-                b.length, 0.0, r,
-                strength=rng.uniform(0.7, 1.0),
-                aspect=aspect,
-                orient=orient,
-                wobble=wobble,
-                cup=cup,
-                tilt=tilt,
-                tilt_dir=tilt_dir,
-                max_depth=cap,
+                b.length,
+                0.0,
+                r,
+                0.7 + (1.0 - 0.7) * rand(),
+                aspect,
+                orient,
+                wobble,
+                cup,
+                tilt,
+                tilt_dir,
+                cap,
             ))
+
+
+def _fill_scratches(n: int, z_lo: float, z_hi: float, rng) -> list[Scratch]:
+    out: list[Scratch] = []
+    if n <= 0:
+        return out
+    append = out.append
+    rand = rng.random
+    gauss = rng.gauss
+    scratch_cls = Scratch
+    pi = math.pi
+    half_pi = pi / 2
+    two_pi = 2.0 * pi
+    len_ratio = 4.0 / 0.3
+    z_span = z_hi - z_lo
+    w_span = 0.18 - 0.1
+    d_span = 0.065 - 0.03
+    b_span = 0.12 - (-0.12)
+    for _ in range(n):
+        u = rand()
+        if u < 0.5:
+            angle = gauss(0.0, 0.2)
+        elif u < 0.7:
+            angle = half_pi + gauss(0.0, 0.2)
+        else:
+            angle = pi * rand()
+        length = 0.3 * len_ratio ** (rand() ** 2)  # skewed short
+        append(scratch_cls(
+            z_lo + z_span * rand(),
+            two_pi * rand(),
+            angle,
+            length,
+            0.1 + w_span * rand(),
+            0.03 + d_span * rand(),
+            (-0.12 + b_span * rand()) * length,
+        ))
+    return out
 
 
 def _add_scratches(cp: Copy, cond: Condition, rng) -> None:
@@ -714,28 +855,16 @@ def _add_scratches(cp: Copy, cond: Condition, rng) -> None:
     (tumbling), the rest any which way; mostly short."""
     handling = 0.05 if cp.lot and cp.lot.pristine and not cond.fired else 0.4 + 0.6 * cp.wear + 0.8 * cp.grime
 
-    def scratch(z_range):
-        u = rng.random()
-        if u < 0.5:
-            angle = rng.gauss(0.0, 0.2)
-        elif u < 0.7:
-            angle = math.pi / 2 + rng.gauss(0.0, 0.2)
-        else:
-            angle = rng.uniform(0, math.pi)
-        length = 0.3 * (4.0 / 0.3) ** (rng.random() ** 2)  # skewed short
-        return Scratch(rng.uniform(*z_range), rng.uniform(0, 2 * math.pi), angle, length,
-                       rng.uniform(0.1, 0.18), rng.uniform(0.03, 0.065), rng.uniform(-0.12, 0.12) * length)
-
     c = cp.case
-    body = ((c.groove_top or c.rim_thickness) + 0.3, c.length - 0.2)
+    body_lo, body_hi = (c.groove_top or c.rim_thickness) + 0.3, c.length - 0.2
     n = _poisson(rng, cond.fine_scratches * handling * _body_area(c) / REF_BODY)
-    cp.case_scratches = [scratch(body) for _ in range(n)]
+    cp.case_scratches = _fill_scratches(n, body_lo, body_hi, rng)
     if cp.kind in ("loaded", "bullet"):
         b = cp.bullet
         lo, hi = (cp.seat_depth if cp.kind == "loaded" else 0.0) + 0.3, b.length - 1.0
         if hi > lo:
             n = _poisson(rng, 0.5 * cond.fine_scratches * handling * _nose_area(cp) / REF_NOSE)
-            cp.bullet_scratches = [scratch((lo, hi)) for _ in range(n)]
+            cp.bullet_scratches = _fill_scratches(n, lo, hi, rng)
 
 
 def _make_radius_lookup(profile):

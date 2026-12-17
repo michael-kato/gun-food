@@ -504,6 +504,15 @@ def test_realize_determinism_and_flats_snapshot():
         assert h.hexdigest()[:16] == expected[cart.key], (cart.key, h.hexdigest()[:16])
 
 
+def test_flat_and_scratch_use_slots():
+    assert "__slots__" in variation.Flat.__dict__
+    assert "__slots__" in variation.Scratch.__dict__
+    f = variation.Flat(1.0, 0.0, 0.2)
+    s = variation.Scratch(1.0, 0.0, 0.1, 1.0, 0.12, 0.04)
+    assert not hasattr(f, "__dict__")
+    assert not hasattr(s, "__dict__")
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):

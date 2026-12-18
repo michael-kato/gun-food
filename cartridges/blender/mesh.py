@@ -82,7 +82,7 @@ def _apply_micro_relief_grid(
     return h
 
 
-def lathe(name: str, profile, segments: int, offset=None, relief: MicroRelief | None = None) -> bpy.types.Mesh:
+def lathe(name: str, profile, segments: int, offset=None, relief: MicroRelief | None = None, shade: bool = True) -> bpy.types.Mesh:
     """Revolve a closed ``(r, z, mat)`` profile (mm) around Z into a watertight mesh (m).
 
     ``offset(r, z, theta) -> (num_rings, segments) mm`` moves non-pole ring vertices radially
@@ -239,7 +239,8 @@ def lathe(name: str, profile, segments: int, offset=None, relief: MicroRelief | 
         me.polygons.foreach_set("loop_total", loop_total)
         me.polygons.foreach_set("material_index", material_index)
     me.update(calc_edges=True)
-    finish_shading(me)
+    if shade:
+        finish_shading(me)
     return me
 
 
@@ -276,15 +277,15 @@ def micro_relief(me: bpy.types.Mesh, amount: float, seed: int, edges=(), waves: 
     me.update()
 
 
-def press_flats(me: bpy.types.Mesh, flats) -> None:
-    """Press flat spots (``variation.Flat``) into a lathed part. Inside each footprint (an
-    ellipse ``radius`` along its long half-axis, with a wobbly outline) the surface is pushed
-    toward the plane through the footprint's lowest point, by ``strength`` (1: dead flat),
-    dished by ``cup``; the outer third blends back into the surface. The plane never sits
-    deeper than FLAT_DEPTH times the footprint (or ``max_depth``), so a footprint reaching
-    over a corner or the tip's dome flattens rather than crushes it. Vertices move along the plane's normal, so a flat can sit anywhere, the very tip
-    of a bullet included; only the outside moves (inner walls face away from the plane)."""
-    if not flats:
+def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
+    """Apply ``flats`` and ``scratches`` in one buffer roundtrip and one ``me.update()``.
+
+    Reads vertex coordinates and normals once, computes polar coordinates and the outward
+    normal mask once, runs ``flats`` before ``scratches`` (recomputing ``r`` and ``th`` only
+    for vertices displaced by flats and widening the scratch Z-search window by ``z_slack``),
+    then writes coordinates back once.
+    """
+    if not flats and not scratches:
         return
     n = len(me.vertices)
     if not n:
@@ -298,92 +299,150 @@ def press_flats(me: bpy.types.Mesh, flats) -> None:
     r = np.hypot(co[:, 0], co[:, 1])
     th = np.arctan2(co[:, 1], co[:, 0])
     outward = nor[:, 0] * np.cos(th) + nor[:, 1] * np.sin(th) > 0.2
-    ztop = co[:, 2].max()
-    z0 = co[:, 2].copy()
-    order = np.argsort(z0, kind="mergesort")
-    z_sorted = z0[order]
-    nor_sorted = nor[order]
-    out_idx = np.nonzero(outward)[0]
-    out_order = out_idx[np.argsort(z0[out_idx], kind="mergesort")]
-    z_out = z0[out_order]
-    r_out = r[out_order]
-    r_clip_out = np.maximum(r_out, 0.5)
-    th_out = th[out_order]
-    r_max = float(r_out.max()) if len(out_order) else 0.0
     z_slack = 0.0
-    for f in flats:
-        if f.z >= ztop - 0.05:  # a flattened tip
-            lo = int(np.searchsorted(z_sorted, ztop - 2.0 * z_slack - 1e-6, side="left"))
-            sub = order[lo:]
-            zs = co[sub, 2]
-            i = int(sub[zs == zs.max()].min())
-        elif not len(out_order):
-            i = 0
-        else:  # the outside vertex nearest (z, theta)
-            w = 0.5 + z_slack
-            lo = int(np.searchsorted(z_out, f.z - w, side="left"))
-            hi = int(np.searchsorted(z_out, f.z + w, side="right"))
-            if lo == hi:
-                lo, hi = 0, len(out_order)
-                sub = out_order
-                arc = np.abs((th_out - f.theta + np.pi) % (2 * np.pi) - np.pi) * r_clip_out
-                scores = r_out - 5.0 * (np.abs(co[sub, 2] - f.z) + arc)
-                best_score = float(scores.max())
-            else:
-                sub = out_order[lo:hi]
-                arc = np.abs((th_out[lo:hi] - f.theta + np.pi) % (2 * np.pi) - np.pi) * r_clip_out[lo:hi]
-                scores = r_out[lo:hi] - 5.0 * (np.abs(co[sub, 2] - f.z) + arc)
-                best_score = float(scores.max())
-                req_w = z_slack + max(0.0, (r_max - best_score) / 5.0) + 1e-6
-                if req_w > w:
-                    lo = int(np.searchsorted(z_out, f.z - req_w, side="left"))
-                    hi = int(np.searchsorted(z_out, f.z + req_w, side="right"))
+
+    if flats:
+        ztop = co[:, 2].max()
+        z0 = co[:, 2].copy()
+        order = np.argsort(z0, kind="mergesort")
+        z_sorted = z0[order]
+        nor_sorted = nor[order]
+        out_order = order[outward[order]]
+        z_out = z0[out_order]
+        r_out = r[out_order]
+        r_clip_out = np.maximum(r_out, 0.5)
+        th_out = th[out_order]
+        r_max = float(r_out.max()) if len(out_order) else 0.0
+        track_moved = bool(scratches) and bool(len(out_order))
+        moved = np.zeros(n, dtype=bool) if track_moved else None
+        for f in flats:
+            if f.z >= ztop - 0.05:  # a flattened tip
+                lo = int(np.searchsorted(z_sorted, ztop - 2.0 * z_slack - 1e-6, side="left"))
+                sub = order[lo:]
+                zs = co[sub, 2]
+                i = int(sub[zs == zs.max()].min())
+            elif not len(out_order):
+                i = 0
+            else:  # the outside vertex nearest (z, theta)
+                w = 0.5 + z_slack
+                lo = int(np.searchsorted(z_out, f.z - w, side="left"))
+                hi = int(np.searchsorted(z_out, f.z + w, side="right"))
+                if lo == hi:
+                    lo, hi = 0, len(out_order)
+                    sub = out_order
+                    arc = np.abs((th_out - f.theta + np.pi) % (2 * np.pi) - np.pi) * r_clip_out
+                    scores = r_out - 5.0 * (np.abs(co[sub, 2] - f.z) + arc)
+                    best_score = float(scores.max())
+                else:
                     sub = out_order[lo:hi]
                     arc = np.abs((th_out[lo:hi] - f.theta + np.pi) % (2 * np.pi) - np.pi) * r_clip_out[lo:hi]
                     scores = r_out[lo:hi] - 5.0 * (np.abs(co[sub, 2] - f.z) + arc)
                     best_score = float(scores.max())
-            i = int(sub[scores == best_score].min())
-        c, n0 = co[i].copy(), nor[i] / max(np.linalg.norm(nor[i]), 1e-9)
-        side = np.array([math.cos(f.tilt_dir), math.sin(f.tilt_dir), 0.0])
-        t = np.cross(n0, side if abs(n0 @ side) < 0.9 else np.array([0.0, 0.0, 1.0]))
-        t /= max(np.linalg.norm(t), 1e-9)
-        nrm = math.cos(f.tilt) * n0 + math.sin(f.tilt) * t
-        e1 = np.array([0.0, 0.0, 1.0]) - nrm[2] * nrm  # footprint axes: along the part, around it
-        if np.linalg.norm(e1) < 0.1:
-            e1 = np.cross(nrm, np.array([1.0, 0.0, 0.0]))
-        e1 /= np.linalg.norm(e1)
-        e2 = np.cross(nrm, e1)
-        half_z = 1.25 * f.radius + z_slack + 1e-6
-        lo = int(np.searchsorted(z_sorted, c[2] - half_z, side="left"))
-        hi = int(np.searchsorted(z_sorted, c[2] + half_z, side="right"))
-        band = order[lo:hi]
-        if not len(band):
-            continue
-        rel_band = co[band] - c
-        mask = (np.einsum("ij,ij->i", rel_band, rel_band) < (1.25 * f.radius) ** 2) & (nor_sorted[lo:hi] @ nrm > 0.6)
-        if not mask.any():
-            continue
-        cand = band[mask]
-        rel = rel_band[mask]
-        along = rel @ nrm
-        x, y = rel @ e1, rel @ e2
-        co_, so_ = math.cos(f.orient), math.sin(f.orient)
-        xr, yr = x * co_ + y * so_, (y * co_ - x * so_) * f.aspect
-        psi = np.arctan2(yr, xr)
-        outline = 1.0 + sum(a * np.cos(k * psi + ph) for k, a, ph in f.wobble)
-        s = np.hypot(xr, yr) / f.radius / np.maximum(outline, 0.4)
-        inside = s < 1.0
-        if not inside.any():
-            continue
-        cap = min(f.max_depth, FLAT_DEPTH * f.radius) / max(f.strength, 1e-3)
-        h = np.maximum(along - max(along[inside].min(), -cap), 0.0)  # height above the plane
-        dish = f.cup * h[inside].max() * np.clip(1 - s * s, 0.0, 1.0)
-        u = np.clip((1.0 - s) / 0.35, 0.0, 1.0)
-        disp = f.strength * (h + dish) * u * u * (3 - 2 * u)
-        co[cand] -= np.outer(disp, nrm)
-        z_slack = max(z_slack, float(np.abs(co[cand, 2] - z0[cand]).max()))
+                    req_w = z_slack + max(0.0, (r_max - best_score) / 5.0) + 1e-6
+                    if req_w > w:
+                        lo = int(np.searchsorted(z_out, f.z - req_w, side="left"))
+                        hi = int(np.searchsorted(z_out, f.z + req_w, side="right"))
+                        sub = out_order[lo:hi]
+                        arc = np.abs((th_out[lo:hi] - f.theta + np.pi) % (2 * np.pi) - np.pi) * r_clip_out[lo:hi]
+                        scores = r_out[lo:hi] - 5.0 * (np.abs(co[sub, 2] - f.z) + arc)
+                        best_score = float(scores.max())
+                i = int(sub[scores == best_score].min())
+            c, n0 = co[i].copy(), nor[i] / max(np.linalg.norm(nor[i]), 1e-9)
+            side = np.array([math.cos(f.tilt_dir), math.sin(f.tilt_dir), 0.0])
+            t = np.cross(n0, side if abs(n0 @ side) < 0.9 else np.array([0.0, 0.0, 1.0]))
+            t /= max(np.linalg.norm(t), 1e-9)
+            nrm = math.cos(f.tilt) * n0 + math.sin(f.tilt) * t
+            e1 = np.array([0.0, 0.0, 1.0]) - nrm[2] * nrm  # footprint axes: along the part, around it
+            if np.linalg.norm(e1) < 0.1:
+                e1 = np.cross(nrm, np.array([1.0, 0.0, 0.0]))
+            e1 /= np.linalg.norm(e1)
+            e2 = np.cross(nrm, e1)
+            half_z = 1.25 * f.radius + z_slack + 1e-6
+            lo = int(np.searchsorted(z_sorted, c[2] - half_z, side="left"))
+            hi = int(np.searchsorted(z_sorted, c[2] + half_z, side="right"))
+            band = order[lo:hi]
+            if not len(band):
+                continue
+            rel_band = co[band] - c
+            mask = (np.einsum("ij,ij->i", rel_band, rel_band) < (1.25 * f.radius) ** 2) & (nor_sorted[lo:hi] @ nrm > 0.6)
+            if not mask.any():
+                continue
+            cand = band[mask]
+            rel = rel_band[mask]
+            along = rel @ nrm
+            x, y = rel @ e1, rel @ e2
+            co_, so_ = math.cos(f.orient), math.sin(f.orient)
+            xr, yr = x * co_ + y * so_, (y * co_ - x * so_) * f.aspect
+            psi = np.arctan2(yr, xr)
+            outline = 1.0 + sum(a * np.cos(k * psi + ph) for k, a, ph in f.wobble)
+            s = np.hypot(xr, yr) / f.radius / np.maximum(outline, 0.4)
+            inside = s < 1.0
+            if not inside.any():
+                continue
+            cap = min(f.max_depth, FLAT_DEPTH * f.radius) / max(f.strength, 1e-3)
+            h = np.maximum(along - max(along[inside].min(), -cap), 0.0)  # height above the plane
+            dish = f.cup * h[inside].max() * np.clip(1 - s * s, 0.0, 1.0)
+            u = np.clip((1.0 - s) / 0.35, 0.0, 1.0)
+            disp = f.strength * (h + dish) * u * u * (3 - 2 * u)
+            co[cand] -= np.outer(disp, nrm)
+            z_slack = max(z_slack, float(np.abs(co[cand, 2] - z0[cand]).max()))
+            if track_moved:
+                moved[cand[inside]] = True
+        if track_moved:
+            moved_idx = np.nonzero(moved)[0]
+            if moved_idx.size:
+                r[moved_idx] = np.hypot(co[moved_idx, 0], co[moved_idx, 1])
+                th[moved_idx] = np.arctan2(co[moved_idx, 1], co[moved_idx, 0])
+                r_out = r[out_order]
+                th_out = th[out_order]
+    else:
+        out_idx = np.nonzero(outward)[0]
+        if not len(out_idx):
+            return
+        z0 = co[:, 2]
+        out_order = out_idx[np.argsort(z0[out_idx])]
+        z_out = z0[out_order]
+        r_out = r[out_order]
+        th_out = th[out_order]
+
+    if scratches and len(out_order):
+        z_post = co[out_order, 2] if z_slack > 0.0 else z_out
+        disp_out = np.zeros(len(out_order))
+        for s in scratches:
+            reach = s.length / 2 + s.width + abs(s.bend)
+            if reach <= 0.0 or s.length <= 0.0 or s.width <= 0.0:
+                continue
+            if z_slack > 0.0:
+                pad = reach + z_slack + 1e-9
+                lo = int(np.searchsorted(z_out, s.z - pad, side="left"))
+                hi = int(np.searchsorted(z_out, s.z + pad, side="right"))
+            else:
+                lo = int(np.searchsorted(z_out, s.z - reach, side="right"))
+                hi = int(np.searchsorted(z_out, s.z + reach, side="left"))
+            if lo >= hi:
+                continue
+            dz = z_post[lo:hi] - s.z
+            dt = ((th_out[lo:hi] - s.theta + np.pi) % (2 * np.pi) - np.pi) * r_out[lo:hi]
+            ca, sa = math.cos(s.angle), math.sin(s.angle)
+            x = (dz * ca + dt * sa) / (s.length / 2)  # -1..1 along
+            across = (dt * ca - dz * sa) - s.bend * (1 - x * x)
+            groove = np.clip(1 - np.abs(across) / s.width, 0.0, 1.0) ** 1.5 * np.sqrt(np.clip(1 - x * x, 0.0, 1.0))
+            disp_out[lo:hi] = np.maximum(disp_out[lo:hi], s.depth * groove)
+        co[out_order] -= nor[out_order] * disp_out[:, None]
+
     me.vertices.foreach_set("co", (co * MM).ravel())
     me.update()
+
+
+def press_flats(me: bpy.types.Mesh, flats) -> None:
+    """Press flat spots (``variation.Flat``) into a lathed part. Inside each footprint (an
+    ellipse ``radius`` along its long half-axis, with a wobbly outline) the surface is pushed
+    toward the plane through the footprint's lowest point, by ``strength`` (1: dead flat),
+    dished by ``cup``; the outer third blends back into the surface. The plane never sits
+    deeper than FLAT_DEPTH times the footprint (or ``max_depth``), so a footprint reaching
+    over a corner or the tip's dome flattens rather than crushes it. Vertices move along the plane's normal, so a flat can sit anywhere, the very tip
+    of a bullet included; only the outside moves (inner walls face away from the plane)."""
+    deform_surface(me, flats, ())
 
 
 def scratch_lines(me: bpy.types.Mesh, scratches) -> None:
@@ -391,44 +450,7 @@ def scratch_lines(me: bpy.types.Mesh, scratches) -> None:
     groove (sharp in the middle, so it catches a thin line of light) tapering out at both ends, along a short, slightly bent path measured
     on the surface (z along the axis, arc length around it). Vertices sink along their
     normals; crossing scratches don't stack; only the outside moves."""
-    if not scratches:
-        return
-    n = len(me.vertices)
-    co = np.empty(n * 3)
-    me.vertices.foreach_get("co", co)
-    co = co.reshape(-1, 3) / MM
-    nor = np.empty(n * 3)
-    me.vertex_normals.foreach_get("vector", nor)
-    nor = nor.reshape(-1, 3)
-    r = np.hypot(co[:, 0], co[:, 1])
-    th = np.arctan2(co[:, 1], co[:, 0])
-    z = co[:, 2]
-    outside = nor[:, 0] * np.cos(th) + nor[:, 1] * np.sin(th) > 0.2
-    out_idx = np.nonzero(outside)[0]
-    if not len(out_idx):
-        return
-    order = np.argsort(z[out_idx])
-    out_idx = out_idx[order]
-    z_out = z[out_idx]
-    r_out = r[out_idx]
-    th_out = th[out_idx]
-    disp_out = np.zeros(len(out_idx))
-    for s in scratches:
-        reach = s.length / 2 + s.width + abs(s.bend)
-        lo = int(np.searchsorted(z_out, s.z - reach, side="right"))
-        hi = int(np.searchsorted(z_out, s.z + reach, side="left"))
-        if lo >= hi:
-            continue
-        dz = z_out[lo:hi] - s.z
-        dt = ((th_out[lo:hi] - s.theta + np.pi) % (2 * np.pi) - np.pi) * r_out[lo:hi]
-        ca, sa = math.cos(s.angle), math.sin(s.angle)
-        x = (dz * ca + dt * sa) / (s.length / 2)  # -1..1 along
-        across = (dt * ca - dz * sa) - s.bend * (1 - x * x)
-        groove = np.clip(1 - np.abs(across) / s.width, 0.0, 1.0) ** 1.5 * np.sqrt(np.clip(1 - x * x, 0.0, 1.0))
-        disp_out[lo:hi] = np.maximum(disp_out[lo:hi], s.depth * groove)
-    co[out_idx] -= nor[out_idx] * disp_out[:, None]
-    me.vertices.foreach_set("co", (co * MM).ravel())
-    me.update()
+    deform_surface(me, (), scratches)
 
 
 def finish_shading(me: bpy.types.Mesh, angle: float = 40.0) -> None:

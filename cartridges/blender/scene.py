@@ -21,15 +21,14 @@ from .mesh import (
     apply_boolean,
     bullet_cavity,
     case_cavity,
+    deform_surface,
     finish_shading,
     edge_attr,
     flatten_head,
     headstamp_tools,
     lathe,
     paint_tip,
-    press_flats,
     primer_attrs,
-    scratch_lines,
     stamp_headstamp,
 )
 
@@ -151,9 +150,9 @@ def case_mesh(cart, cp: variation.Copy, name: str) -> tuple[bpy.types.Mesh, str]
         segs,
         offset=lambda r, z, th: variation.case_offsets_grid(cp, r, z, th),
         relief=MicroRelief(cp.micro, variation.copy_seed(cp.seed, "micro-case"), edges),
+        shade=False,
     )
-    press_flats(me, cp.case_flats)
-    scratch_lines(me, cp.case_scratches)
+    deform_surface(me, cp.case_flats, cp.case_scratches)
     me.materials.append(metal_material(cp.case.material))
     tools, region = headstamp_tools(cart, cp, random.Random(cp.headstamp_seed))
     solver = "none"
@@ -161,6 +160,8 @@ def case_mesh(cart, cp: variation.Copy, name: str) -> tuple[bpy.types.Mesh, str]
         me, solver = stamp_headstamp(me, tools, region=region, case=c)
         finish_shading(me)
         flatten_head(me, region[3] if region else 0.3)
+    else:
+        finish_shading(me)
     co, nor = case_cavity(me, cp.case, region)
     edge_attr(me, co=co, nor=nor)
     me.name = name
@@ -180,8 +181,7 @@ def bullet_mesh(cp: variation.Copy, name: str) -> bpy.types.Mesh:
         offset=(lambda r, z, th: variation.bullet_offsets_grid(cp, r, z, th)) if cp.bullet_dents else None,
         relief=MicroRelief(cp.micro * soft, variation.copy_seed(cp.seed, "micro-bullet"), (0.0, cp.bullet.length)),
     )
-    press_flats(me, cp.bullet_flats)
-    scratch_lines(me, cp.bullet_scratches)
+    deform_surface(me, cp.bullet_flats, cp.bullet_scratches)
     me.materials.append(metal_material(cp.bullet.jacket))
     me.materials.append(metal_material(cp.bullet.core))
     if cp.lot and cp.lot.tip != "none" and cp.tip_length > 0:

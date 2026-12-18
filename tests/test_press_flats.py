@@ -458,12 +458,30 @@ def test_regression_no_full_mesh_scan():
     einsum_counts: list[int] = []
     abs_counts: list[int] = []
     full_argmax_or_where: list[int] = []
+    cross_calls = 0
+    norm_calls = 0
 
     real_np = mesh.np
 
+    class _CountingLinalg:
+        def __getattr__(self, name):
+            return getattr(real_np.linalg, name)
+
+        def norm(self, *args, **kwargs):
+            nonlocal norm_calls
+            norm_calls += 1
+            return real_np.linalg.norm(*args, **kwargs)
+
     class _CountingNP:
+        linalg = _CountingLinalg()
+
         def __getattr__(self, name):
             return getattr(real_np, name)
+
+        def cross(self, *args, **kwargs):
+            nonlocal cross_calls
+            cross_calls += 1
+            return real_np.cross(*args, **kwargs)
 
         def einsum(self, subscripts, *operands, **kwargs):
             if subscripts == "ij,ij->i" and operands:
@@ -492,12 +510,86 @@ def test_regression_no_full_mesh_scan():
         mesh.np = real_np
 
     assert not full_argmax_or_where, f"full-mesh argmax/where detected: {full_argmax_or_where[:5]}"
+    assert cross_calls == 0, f"per-flat np.cross calls returned: {cross_calls}"
+    assert norm_calls == 0, f"per-flat np.linalg.norm calls returned: {norm_calls}"
     assert len(einsum_counts) == n_flats, f"expected {n_flats} candidate scans, got {len(einsum_counts)}"
     avg_cand = sum(einsum_counts) / len(einsum_counts)
     avg_abs = sum(abs_counts) / len(abs_counts)
-    assert avg_cand < 0.10 * n, f"candidate scan too wide: avg {avg_cand:.1f} / {n} ({100 * avg_cand / n:.1f}%)"
-    assert avg_abs < 0.15 * n, f"center/abs scan too wide: avg {avg_abs:.1f} / {n} ({100 * avg_abs / n:.1f}%)"
-    assert max(einsum_counts) < 0.50 * n, f"single flat scanned {max(einsum_counts)} / {n} vertices"
+    # Circumferential sector pruning must keep Stage 2 well below a full 360-degree z-band scan.
+    assert avg_cand < 0.015 * n, f"Stage 2 circumferential pruning regressed: avg {avg_cand:.1f} / {n} ({100 * avg_cand / n:.2f}%)"
+    assert avg_abs < 0.01 * n, f"Stage 1 circumferential pruning regressed: avg {avg_abs:.1f} / {n} ({100 * avg_abs / n:.2f}%)"
+    assert max(einsum_counts) < 0.30 * n, f"single flat scanned {max(einsum_counts)} / {n} vertices"
+
+
+def test_angular_wraparound_equivalence():
+    """Verify exact equivalence for flats at and across the theta = +-pi seam."""
+    pts = []
+    nors = []
+    for z in np.linspace(0.0, 12.0, 60):
+        for k in range(64):
+            t = -math.pi + 2.0 * math.pi * k / 64
+            pts.append((5.0 * math.cos(t), 5.0 * math.sin(t), float(z)))
+            nors.append((math.cos(t), math.sin(t), 0.0))
+        # Explicit vertices on both sides of the +-pi branch cut
+        pts.append((-5.0, 0.0, float(z)))
+        nors.append((-1.0, 0.0, 0.0))
+        pts.append((-5.0, -1e-12, float(z)))
+        nors.append((-1.0, 0.0, 0.0))
+    co = np.array(pts, dtype=np.float64) * mesh.MM
+    nor = np.array(nors, dtype=np.float64)
+    me = FakeMesh(co, nor)
+    flats = [
+        _make_flat(z=4.0, theta=math.pi, radius=1.5, max_depth=0.25, strength=1.0, tilt=0.15),
+        _make_flat(z=4.2, theta=-math.pi, radius=1.5, max_depth=0.25, strength=1.0, tilt=-0.12),
+        _make_flat(z=6.0, theta=math.pi - 1e-4, radius=1.2, max_depth=0.2, strength=1.0),
+        _make_flat(z=6.1, theta=-math.pi + 1e-4, radius=1.2, max_depth=0.2, strength=1.0),
+        _make_flat(z=8.0, theta=3.0 * math.pi - 0.02, radius=1.4, max_depth=0.2, strength=0.95),
+        _make_flat(z=8.1, theta=-3.0 * math.pi + 0.02, radius=1.4, max_depth=0.2, strength=0.95),
+    ]
+    _assert_equivalent(me, flats, "angular_wraparound_pi_seam")
+
+
+def test_float32_storage_parity():
+    """Verify parity when vertex coordinates and normals use float32 storage like Blender."""
+
+    class _Float32Prop:
+        def __init__(self, data: np.ndarray):
+            self._data = np.asarray(data, dtype=np.float32).copy()
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+        def foreach_get(self, _attr: str, seq: np.ndarray) -> None:
+            seq[:] = self._data.ravel()
+
+        def foreach_set(self, _attr: str, seq: np.ndarray) -> None:
+            self._data[:] = np.asarray(seq, dtype=np.float32).reshape(-1, 3)
+
+    class _Float32Mesh:
+        def __init__(self, co_m: np.ndarray, normals: np.ndarray):
+            self.vertices = _Float32Prop(co_m)
+            self.vertex_normals = _Float32Prop(normals)
+            self._co = self.vertices._data
+            self._nor = self.vertex_normals._data
+            self.updated = 0
+
+        def update(self) -> None:
+            self.updated += 1
+
+        def clone(self) -> _Float32Mesh:
+            return _Float32Mesh(self._co, self._nor)
+
+    by_key = _catalog_carts()
+    for key, kind, idx in (("308", "fired", 3), ("9mm", "loaded", 0)):
+        cart = by_key[key]
+        cp = variation.realize(cart, variation.copy_seed(1, key, kind, idx), kind)
+        src = _build_case_mesh(cp)
+        f32_me = _Float32Mesh(src._co, src._nor)
+        _assert_equivalent(f32_me, cp.case_flats, f"float32.{key}.{kind}.{idx}.case", atol=1e-12)
+        if kind == "loaded" and cp.bullet_flats:
+            bsrc = _build_bullet_mesh(cp)
+            f32_bme = _Float32Mesh(bsrc._co, bsrc._nor)
+            _assert_equivalent(f32_bme, cp.bullet_flats, f"float32.{key}.{kind}.{idx}.bullet", atol=1e-12)
 
 
 def run_benchmark() -> None:

@@ -282,8 +282,8 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
 
     Reads vertex coordinates and normals once, computes polar coordinates and the outward
     normal mask once, runs ``flats`` before ``scratches`` (recomputing ``r`` and ``th`` only
-    for vertices displaced by flats and widening the scratch Z-search window by ``z_slack``),
-    then writes coordinates back once.
+    for vertices displaced by flats and indexing post-flat outer vertices in a 2D
+    ``(z, theta)`` CSR spatial grid for scratches), then writes coordinates back once.
     """
     if not flats and not scratches:
         return
@@ -299,9 +299,9 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
     r = np.hypot(co[:, 0], co[:, 1])
     th = np.arctan2(co[:, 1], co[:, 0])
     outward = nor[:, 0] * np.cos(th) + nor[:, 1] * np.sin(th) > 0.2
-    z_slack = 0.0
 
     if flats:
+        z_slack = 0.0
         ztop = co[:, 2].max()
         z0 = co[:, 2].copy()
         order = np.argsort(z0, kind="mergesort")
@@ -393,42 +393,191 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
             if moved_idx.size:
                 r[moved_idx] = np.hypot(co[moved_idx, 0], co[moved_idx, 1])
                 th[moved_idx] = np.arctan2(co[moved_idx, 1], co[moved_idx, 0])
-                r_out = r[out_order]
-                th_out = th[out_order]
+        out_idx = out_order
     else:
         out_idx = np.nonzero(outward)[0]
         if not len(out_idx):
             return
-        z0 = co[:, 2]
-        out_order = out_idx[np.argsort(z0[out_idx])]
-        z_out = z0[out_order]
-        r_out = r[out_order]
-        th_out = th[out_order]
 
-    if scratches and len(out_order):
-        z_post = co[out_order, 2] if z_slack > 0.0 else z_out
-        disp_out = np.zeros(len(out_order))
+    if scratches and len(out_idx):
+        z_raw = co[out_idx, 2]
+        r_raw = r[out_idx]
+        th_raw = th[out_idx]
+
+        two_pi = 2.0 * math.pi
+        pi = math.pi
+        z_min = float(z_raw.min())
+        z_max = float(z_raw.max())
+        z_span = z_max - z_min
+        if z_span > 0.0:
+            nz = max(1, min(128, int(math.ceil(z_span / 0.75))))
+            inv_dz = nz / z_span
+            z_bin = ((z_raw - z_min) * inv_dz).astype(np.int32)
+            np.clip(z_bin, 0, nz - 1, out=z_bin)
+        else:
+            nz = 1
+            inv_dz = 0.0
+            z_bin = np.zeros(len(out_idx), dtype=np.int32)
+
+        n_th = 64
+        inv_dth = n_th / two_pi
+        th_pos = np.where(th_raw < 0.0, th_raw + two_pi, th_raw)
+        th_bin = (th_pos * inv_dth).astype(np.int32)
+        th_bin[th_bin >= n_th] = 0
+
+        r_min = np.full(nz, np.inf)
+        np.minimum.at(r_min, z_bin, r_raw)
+        r_min_list = r_min.tolist()
+
+        cell = z_bin * n_th + th_bin
+        cell_order = np.argsort(cell, kind="stable")
+        counts = np.bincount(cell, minlength=nz * n_th)
+        offsets = np.empty(nz * n_th + 1, dtype=np.intp)
+        offsets[0] = 0
+        np.cumsum(counts, out=offsets[1:])
+        offsets_list = offsets.tolist()
+
+        out_idx = out_idx[cell_order]
+        z_out = z_raw[cell_order]
+        r_out = r_raw[cell_order]
+        th_out = th_raw[cell_order]
+        disp_out = np.zeros(len(out_idx))
+
+        starts: list[int] = []
+        lengths: list[int] = []
+        s_indices: list[int] = []
+        s_params: list[tuple[float, ...]] = []
+        batch_total = 0
+        chunk_cap = 262_144
+
+        def _flush() -> None:
+            nonlocal batch_total
+            if not starts:
+                return
+            st = np.asarray(starts, dtype=np.intp)
+            ln = np.asarray(lengths, dtype=np.intp)
+            si = np.asarray(s_indices, dtype=np.intp)
+            vidx = np.arange(batch_total, dtype=np.intp)
+            cum = np.cumsum(ln)
+            vidx += np.repeat(st - (cum - ln), ln)
+            sidx = np.repeat(si, ln)
+
+            params = np.asarray(s_params, dtype=np.float64)
+            dz = z_out[vidx] - params[sidx, 0]
+            dt = ((th_out[vidx] - params[sidx, 1] + pi) % two_pi - pi) * r_out[vidx]
+            mask = (np.abs(dz) < params[sidx, 2]) & (np.abs(dt) < params[sidx, 3])
+            if mask.any():
+                v_m = vidx[mask]
+                s_m = sidx[mask]
+                dz_m = dz[mask]
+                dt_m = dt[mask]
+                ca_m = params[s_m, 4]
+                sa_m = params[s_m, 5]
+                hl_m = params[s_m, 6]
+                w_m = params[s_m, 7]
+                d_m = params[s_m, 8]
+                b_m = params[s_m, 9]
+                x = (dz_m * ca_m + dt_m * sa_m) / hl_m  # -1..1 along
+                one_m_x2 = 1.0 - x * x
+                across = (dt_m * ca_m - dz_m * sa_m) - b_m * one_m_x2
+                groove = (np.maximum(0.0, 1.0 - np.abs(across) / w_m) ** 1.5) * np.sqrt(np.maximum(0.0, one_m_x2))
+                pos = groove > 0.0
+                if pos.any():
+                    np.maximum.at(disp_out, v_m[pos], d_m[pos] * groove[pos])
+
+            starts.clear()
+            lengths.clear()
+            s_indices.clear()
+            s_params.clear()
+            batch_total = 0
+
         for s in scratches:
-            reach = s.length / 2 + s.width + abs(s.bend)
-            if reach <= 0.0 or s.length <= 0.0 or s.width <= 0.0:
+            length = s.length
+            width = s.width
+            depth = s.depth
+            if length <= 0.0 or width <= 0.0 or depth <= 0.0:
                 continue
-            if z_slack > 0.0:
-                pad = reach + z_slack + 1e-9
-                lo = int(np.searchsorted(z_out, s.z - pad, side="left"))
-                hi = int(np.searchsorted(z_out, s.z + pad, side="right"))
-            else:
-                lo = int(np.searchsorted(z_out, s.z - reach, side="right"))
-                hi = int(np.searchsorted(z_out, s.z + reach, side="left"))
-            if lo >= hi:
-                continue
-            dz = z_post[lo:hi] - s.z
-            dt = ((th_out[lo:hi] - s.theta + np.pi) % (2 * np.pi) - np.pi) * r_out[lo:hi]
+            half_len = length / 2
+            bend = s.bend
+            cross_lim = width + abs(bend)
             ca, sa = math.cos(s.angle), math.sin(s.angle)
-            x = (dz * ca + dt * sa) / (s.length / 2)  # -1..1 along
-            across = (dt * ca - dz * sa) - s.bend * (1 - x * x)
-            groove = np.clip(1 - np.abs(across) / s.width, 0.0, 1.0) ** 1.5 * np.sqrt(np.clip(1 - x * x, 0.0, 1.0))
-            disp_out[lo:hi] = np.maximum(disp_out[lo:hi], s.depth * groove)
-        co[out_order] -= nor[out_order] * disp_out[:, None]
+            z_reach = half_len * abs(ca) + cross_lim * abs(sa) + 1e-9
+            dt_reach = half_len * abs(sa) + cross_lim * abs(ca) + 1e-9
+            sz = s.z
+            if sz + z_reach < z_min or sz - z_reach > z_max:
+                continue
+            if nz == 1:
+                iz0 = 0
+                iz1 = 0
+            else:
+                iz0 = int(math.floor((sz - z_reach - z_min) * inv_dz))
+                iz1 = int(math.floor((sz + z_reach - z_min) * inv_dz))
+                if iz0 < 0:
+                    iz0 = 0
+                if iz1 >= nz:
+                    iz1 = nz - 1
+                if iz0 > iz1:
+                    continue
+            s_theta = s.theta
+            s_th = s_theta % two_pi
+            p_idx = len(s_params)
+            added = False
+
+            for iz in range(iz0, iz1 + 1):
+                row_start = iz * n_th
+                row_end = row_start + n_th
+                a_all = offsets_list[row_start]
+                b_all = offsets_list[row_end]
+                if a_all == b_all:
+                    continue
+                rm = r_min_list[iz]
+                if rm <= 0.0:
+                    a0, b0_off, a1, b1_off = a_all, b_all, 0, 0
+                else:
+                    dth_reach = dt_reach / rm + 1e-12
+                    if dth_reach >= pi:
+                        a0, b0_off, a1, b1_off = a_all, b_all, 0, 0
+                    else:
+                        b0 = int(math.floor((s_th - dth_reach) * inv_dth))
+                        b1 = int(math.floor((s_th + dth_reach) * inv_dth))
+                        if b1 - b0 + 1 >= n_th:
+                            a0, b0_off, a1, b1_off = a_all, b_all, 0, 0
+                        else:
+                            it0 = b0 % n_th
+                            it1 = b1 % n_th
+                            if it0 <= it1:
+                                a0 = offsets_list[row_start + it0]
+                                b0_off = offsets_list[row_start + it1 + 1]
+                                a1 = b1_off = 0
+                            else:
+                                a0 = offsets_list[row_start + it0]
+                                b0_off = b_all
+                                a1 = a_all
+                                b1_off = offsets_list[row_start + it1 + 1]
+                if b0_off > a0:
+                    starts.append(a0)
+                    ln0 = b0_off - a0
+                    lengths.append(ln0)
+                    s_indices.append(p_idx)
+                    batch_total += ln0
+                    added = True
+                if b1_off > a1:
+                    starts.append(a1)
+                    ln1 = b1_off - a1
+                    lengths.append(ln1)
+                    s_indices.append(p_idx)
+                    batch_total += ln1
+                    added = True
+            if added:
+                s_params.append((sz, s_theta, z_reach, dt_reach, ca, sa, half_len, width, depth, bend))
+                if batch_total >= chunk_cap:
+                    _flush()
+        _flush()
+
+        moved_s = np.nonzero(disp_out > 0.0)[0]
+        if len(moved_s):
+            m_idx = out_idx[moved_s]
+            co[m_idx] -= nor[m_idx] * disp_out[moved_s, None]
 
     me.vertices.foreach_set("co", (co * MM).ravel())
     me.update()

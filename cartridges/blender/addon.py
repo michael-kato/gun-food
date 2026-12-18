@@ -24,7 +24,7 @@ from mathutils import Matrix, Vector
 
 from .. import specs, variation
 from . import scene as sc
-from .mesh import MM
+from .mesh import MM, headstamp_scratch_scene
 
 ROOT_COLLECTION = "Gun Food"
 KINDS = [
@@ -251,9 +251,10 @@ class GUNFOOD_OT_add(bpy.types.Operator):
         origin = context.scene.cursor.location.copy()
         rng = random.Random(base_seed)
         made = []
-        for i, (dx, dy) in enumerate(_offsets(s.count, pitch, s.arrangement)):
-            seed = variation.copy_seed(base_seed, cart.key, s.kind, i)
-            made.append(make(cart, s.kind, seed, origin + Vector((dx, dy, 0.0)), rng.uniform(0, 2 * math.pi)))
+        with headstamp_scratch_scene():
+            for i, (dx, dy) in enumerate(_offsets(s.count, pitch, s.arrangement)):
+                seed = variation.copy_seed(base_seed, cart.key, s.kind, i)
+                made.append(make(cart, s.kind, seed, origin + Vector((dx, dy, 0.0)), rng.uniform(0, 2 * math.pi)))
         _select(context, made)
         self.report({"INFO"}, f"Added {len(made)} {cart.name} ({s.kind}), seed {base_seed}")
         return {"FINISHED"}
@@ -278,14 +279,15 @@ class GUNFOOD_OT_reroll(bpy.types.Operator):
         make = _Maker(context, s)
         rng = random.Random(_new_seed(s))
         made = []
-        for root in roots:
-            cart, kind = found[root["cartridge"]], root.get("kind", "loaded")
-            parent, inv, basis = root.parent, root.matrix_parent_inverse.copy(), root.matrix_basis.copy()
-            colls = list(root.users_collection)
-            _delete(root)
-            new = make(cart, kind, rng.randrange(1 << 30), colls=colls)
-            new.parent, new.matrix_parent_inverse, new.matrix_basis = parent, inv, basis
-            made.append(new)
+        with headstamp_scratch_scene():
+            for root in roots:
+                cart, kind = found[root["cartridge"]], root.get("kind", "loaded")
+                parent, inv, basis = root.parent, root.matrix_parent_inverse.copy(), root.matrix_basis.copy()
+                colls = list(root.users_collection)
+                _delete(root)
+                new = make(cart, kind, rng.randrange(1 << 30), colls=colls)
+                new.parent, new.matrix_parent_inverse, new.matrix_basis = parent, inv, basis
+                made.append(new)
         _select(context, made)
         self.report({"INFO"}, f"Re-rolled {len(made)} copies")
         return {"FINISHED"}
@@ -310,12 +312,13 @@ class GUNFOOD_OT_duplicate(bpy.types.Operator):
         make = _Maker(context, s)
         rng = random.Random(_new_seed(s))
         made = []
-        for root in roots:
-            cart, kind = found[root["cartridge"]], root.get("kind", "loaded")
-            new = make(cart, kind, rng.randrange(1 << 30), colls=list(root.users_collection))
-            shift = Matrix.Translation(Vector((cart.max_dia + 1.0, 0.0, 0.0)) * MM)
-            new.matrix_world = shift @ root.matrix_world
-            made.append(new)
+        with headstamp_scratch_scene():
+            for root in roots:
+                cart, kind = found[root["cartridge"]], root.get("kind", "loaded")
+                new = make(cart, kind, rng.randrange(1 << 30), colls=list(root.users_collection))
+                shift = Matrix.Translation(Vector((cart.max_dia + 1.0, 0.0, 0.0)) * MM)
+                new.matrix_world = shift @ root.matrix_world
+                made.append(new)
         _select(context, made)
         self.report({"INFO"}, f"Added {len(made)} new variations")
         return {"FINISHED"}

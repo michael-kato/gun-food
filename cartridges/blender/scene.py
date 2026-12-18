@@ -24,6 +24,7 @@ from .mesh import (
     finish_shading,
     edge_attr,
     flatten_head,
+    headstamp_scratch_scene,
     headstamp_tools,
     lathe,
     paint_tip,
@@ -320,24 +321,25 @@ def build_layout(carts, seed=1, columns=3, condition=None):
     total_d = sum(row_d) + GAP * (len(rows) - 1)
 
     y_top = total_d / 2
-    for ri, row in enumerate(rows):
-        y_c = y_top - row_d[ri] / 2
-        x_left = -total_w / 2
-        for ci, (cart, sizes, _block_w, _) in enumerate(row):
-            coll = _collection(cart.key, root)
-            primers: dict = {}
-            x = x_left
-            for kind, (gw, _gd) in zip(GROUP_KINDS, sizes):
-                dia = _group_dia(cart, kind)
-                cx = x + gw / 2
-                for i, (dx, dy) in enumerate(_hex7(dia + CLEARANCE)):
-                    cp = variation.realize(cart, variation.copy_seed(seed, cart.key, kind, i), kind, condition)
-                    loc = Vector(((cx + dx) * MM, (y_c + dy) * MM, 0.0))
-                    make_copy(coll, f"{cart.key}.{kind}.{i}", cart, cp, primers, loc, rng.uniform(0, 2 * math.pi), stats)
-                x += gw + GAP
-            _label(labels, cart.name, (x_left + 1.0) * MM, (y_c - row_d[ri] / 2 - 2.0) * MM)
-            x_left += col_w[ci] + GAP
-        y_top -= row_d[ri] + GAP
+    with headstamp_scratch_scene():
+        for ri, row in enumerate(rows):
+            y_c = y_top - row_d[ri] / 2
+            x_left = -total_w / 2
+            for ci, (cart, sizes, _block_w, _) in enumerate(row):
+                coll = _collection(cart.key, root)
+                primers: dict = {}
+                x = x_left
+                for kind, (gw, _gd) in zip(GROUP_KINDS, sizes):
+                    dia = _group_dia(cart, kind)
+                    cx = x + gw / 2
+                    for i, (dx, dy) in enumerate(_hex7(dia + CLEARANCE)):
+                        cp = variation.realize(cart, variation.copy_seed(seed, cart.key, kind, i), kind, condition)
+                        loc = Vector(((cx + dx) * MM, (y_c + dy) * MM, 0.0))
+                        make_copy(coll, f"{cart.key}.{kind}.{i}", cart, cp, primers, loc, rng.uniform(0, 2 * math.pi), stats)
+                    x += gw + GAP
+                _label(labels, cart.name, (x_left + 1.0) * MM, (y_c - row_d[ri] / 2 - 2.0) * MM)
+                x_left += col_w[ci] + GAP
+            y_top -= row_d[ri] + GAP
     return total_w, total_d, stats
 
 

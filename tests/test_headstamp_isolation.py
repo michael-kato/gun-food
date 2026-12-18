@@ -43,10 +43,48 @@ class _BpyProxy:
         self._real = real_bpy
         self.depsgraph_calls = 0
         self.scene_links: list[str] = []
+        self.scenes_created: list[str] = []
 
     def __getattr__(self, name):
         if name == "context":
             return _ContextProxy(self._real.context, self)
+        if name == "data":
+            return _DataProxy(self._real.data, self)
+        return getattr(self._real, name)
+
+
+class _DataProxy:
+    def __init__(self, real_data, root):
+        self._real = real_data
+        self._root = root
+
+    @property
+    def scenes(self):
+        return _ScenesProxy(self._real.scenes, self._root)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+class _ScenesProxy:
+    def __init__(self, real_scenes, root):
+        self._real = real_scenes
+        self._root = root
+
+    def new(self, name):
+        self._root.scenes_created.append(name)
+        return self._real.new(name)
+
+    def __contains__(self, item):
+        return item in self._real
+
+    def __iter__(self):
+        return iter(self._real)
+
+    def __len__(self):
+        return len(self._real)
+
+    def __getattr__(self, name):
         return getattr(self._real, name)
 
 
@@ -261,11 +299,240 @@ def test_addon_and_layout_no_temp_scene_links():
     check(len(bpy.data.scenes) == scenes_before, f"zero orphan scenes after add-on + build_layout ({scenes_before} -> {len(bpy.data.scenes)})")
 
 
+def test_seam_matching_boundary_bins_and_collisions():
+    rng = np.random.default_rng(42)
+    n = 512
+    angles = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False)
+    r = 0.005
+    b_co = np.column_stack((r * np.cos(angles), r * np.sin(angles), np.full(n, 0.0004)))
+    perm = rng.permutation(n)
+    h_co = b_co[perm].copy()
+
+    # Exact permutation match (fast quantized path).
+    matched = mesh._match_seam_vertices(h_co, b_co)
+    check(matched is not None and np.array_equal(matched, perm), "seam matching: exact 512-vertex permutation matches")
+
+    # Vertices straddling 1e-5 m quantization bin boundaries within 1e-6 m tolerance.
+    b_edge = np.array(
+        [
+            [0.46e-5, 0.0, 0.0004],
+            [1.47e-5, 0.48e-5, 0.0004],
+            [-0.46e-5, -1.49e-5, 0.0004],
+            [0.004, 0.002, 0.0004],
+        ],
+        dtype=np.float64,
+    )
+    h_edge = np.array(
+        [
+            [0.54e-5, 0.0, 0.0004],  # crosses +0.5e-5 bin boundary, dist = 0.8e-6 <= 1e-6
+            [1.52e-5, 0.52e-5, 0.0004],  # crosses x and y bin boundaries, dist = ~0.64e-6 <= 1e-6
+            [-0.53e-5, -1.52e-5, 0.0004],  # crosses negative bin boundaries, dist = ~0.76e-6 <= 1e-6
+            [0.004, 0.002, 0.0004],
+        ],
+        dtype=np.float64,
+    )
+    perm_e = np.array([2, 0, 3, 1])
+    matched_e = mesh._match_seam_vertices(h_edge[perm_e], b_edge)
+    check(
+        matched_e is not None and np.array_equal(matched_e, perm_e),
+        "seam matching: vertices straddling 1e-5 m bin boundaries within 1e-6 m match via exact fallback",
+    )
+
+    # Same-bin collisions (two body vertices in the same 1e-5 m bin, 3e-6 m apart) with 5e-7 m jitter.
+    b_col = np.array(
+        [
+            [0.001000, 0.002000, 0.0004],
+            [0.001003, 0.002000, 0.0004],
+            [0.003000, 0.002000, 0.0004],
+        ],
+        dtype=np.float64,
+    )
+    h_col = np.array(
+        [
+            [0.0010034, 0.0020001, 0.0004],  # matches b_col[1]
+            [0.0030000, 0.0020000, 0.0004],  # matches b_col[2]
+            [0.0010002, 0.0019998, 0.0004],  # matches b_col[0]
+        ],
+        dtype=np.float64,
+    )
+    matched_c = mesh._match_seam_vertices(h_col, b_col)
+    check(
+        matched_c is not None and np.array_equal(matched_c, np.array([1, 2, 0])),
+        "seam matching: same-bin colliding vertices match accurately via exact fallback",
+    )
+
+    # Out-of-tolerance (> 1e-6 m) rejected.
+    h_bad = b_edge.copy()
+    h_bad[0, 0] += 1.2e-6
+    check(mesh._match_seam_vertices(h_bad, b_edge) is None, "seam matching: rejects > 1e-6 m displacement")
+
+    # Non-bijective (duplicate head vertex) rejected.
+    h_dup = b_edge.copy()
+    h_dup[1] = b_edge[0]
+    check(mesh._match_seam_vertices(h_dup, b_edge) is None, "seam matching: rejects non-bijective duplicate")
+
+    # Large coordinates (> 10.5 m) exercise structured-key fallback.
+    b_far = b_edge + 25.0
+    h_far = h_edge[perm_e] + 25.0
+    matched_far = mesh._match_seam_vertices(h_far, b_far)
+    check(
+        matched_far is not None and np.array_equal(matched_far, perm_e),
+        "seam matching: large-coordinate structured-key path matches",
+    )
+
+
+def _ref_boundary_half_edges(lv: np.ndarray, ls: np.ndarray, lt: np.ndarray, seam_mask: np.ndarray) -> set[tuple[int, int]]:
+    if not ls.size:
+        return set()
+    poly_seam = np.add.reduceat(seam_mask[lv].astype(np.int32), ls) >= 2
+    cand: set[tuple[int, int]] = set()
+    for p in np.nonzero(poly_seam)[0]:
+        s = int(ls[p])
+        t = int(lt[p])
+        ring = lv[s : s + t]
+        for i in range(t):
+            u = int(ring[i])
+            v = int(ring[(i + 1) % t])
+            if seam_mask[u] and seam_mask[v]:
+                cand.add((u, v))
+    return {e for e in cand if (e[1], e[0]) not in cand}
+
+
+def test_vectorized_boundary_half_edges_equivalence():
+    # Empty input.
+    empty_i32 = np.empty(0, dtype=np.int32)
+    empty_mask = np.empty(0, dtype=bool)
+    check(
+        mesh._boundary_half_edges(empty_i32, empty_i32, empty_i32, empty_mask) == set(),
+        "_boundary_half_edges: empty input returns empty set",
+    )
+
+    # Synthetic mixed tri + quad mesh with interior shared seam edges and open boundary seam edges.
+    lv = np.array([0, 1, 2, 3, 1, 4, 5, 2, 2, 5, 6], dtype=np.int32)
+    ls = np.array([0, 4, 8], dtype=np.int32)
+    lt = np.array([4, 4, 3], dtype=np.int32)
+    seam_mask = np.array([False, True, True, False, True, True, False], dtype=bool)
+    got = mesh._boundary_half_edges(lv, ls, lt, seam_mask)
+    ref = _ref_boundary_half_edges(lv, ls, lt, seam_mask)
+    check(got == ref and len(got) > 0, f"_boundary_half_edges: synthetic tri/quad matches reference ({got})")
+
+    # Real sliced cartridge body submeshes (centerfire 9mm + rimfire 22LR) with open seam boundary loops.
+    for key in ("9mm", "22LR"):
+        cart = specs.load_all(keys=[key])[0]
+        cp = variation.realize(cart, variation.copy_seed(1, key, "loaded", 0), "loaded")
+        c = cp.case
+        prof = scene.profiles.refine(scene.profiles.case_profile(c, cp.crimp), mesh.FINE_STEP, outside_only=True)
+        segs = scene._fine_segments(mesh.CASE_SEGMENTS, max(c.rim_dia, c.base_dia) / 2)
+        me = mesh.lathe(f"_bhe_{key}", prof, segs)
+        try:
+            co, mlv, mls, mlt, _ = mesh._mesh_arrays(me)
+            z_cut = np.float32(0.4 * mesh.MM)
+            v_low = co[:, 2] <= z_cut
+            head_mask = np.add.reduceat(v_low[mlv].astype(np.int32), mls) > 0
+            body_idx = np.nonzero(~head_mask)[0]
+            b_lt = mlt[body_idx]
+            b_ls = np.empty(body_idx.size, dtype=np.int32)
+            b_ls[0] = 0
+            np.cumsum(b_lt[:-1], out=b_ls[1:])
+            total_l = int(b_ls[-1] + b_lt[-1])
+            l_ids = np.repeat(mls[body_idx], b_lt) + (np.arange(total_l, dtype=np.int32) - np.repeat(b_ls, b_lt))
+            b_lv = mlv[l_ids]
+            h_idx = np.nonzero(head_mask)[0]
+            h_lt = mlt[h_idx]
+            h_ls = np.empty(h_idx.size, dtype=np.int32)
+            h_ls[0] = 0
+            np.cumsum(h_lt[:-1], out=h_ls[1:])
+            h_total = int(h_ls[-1] + h_lt[-1])
+            h_lids = np.repeat(mls[h_idx], h_lt) + (np.arange(h_total, dtype=np.int32) - np.repeat(h_ls, h_lt))
+            b_used = np.zeros(len(co), dtype=bool)
+            b_used[b_lv] = True
+            h_used = np.zeros(len(co), dtype=bool)
+            h_used[mlv[h_lids]] = True
+            smask = b_used & h_used
+            got_m = mesh._boundary_half_edges(b_lv, b_ls, b_lt, smask)
+            ref_m = _ref_boundary_half_edges(b_lv, b_ls, b_lt, smask)
+            check(
+                got_m == ref_m and len(got_m) > 0,
+                f"_boundary_half_edges: {key} open seam matches pure-Python reference ({len(got_m)} edges)",
+            )
+        finally:
+            bpy.data.meshes.remove(me)
+
+
+def test_scoped_scratch_scene_reuse_and_cleanup():
+    proxy = _BpyProxy(bpy)
+    orig_mesh_bpy = mesh.bpy
+    orig_scene_bpy = scene.bpy
+    scenes_before = len(bpy.data.scenes)
+    objects_before = len(bpy.data.objects)
+    meshes_before = len(bpy.data.meshes)
+
+    mesh.bpy = proxy
+    scene.bpy = proxy
+    try:
+        # 1. Re-entrant context manager creates one scene and removes it on outer exit.
+        with mesh.headstamp_scratch_scene() as sc_outer:
+            with mesh.headstamp_scratch_scene() as sc_inner:
+                check(sc_outer is sc_inner, "headstamp_scratch_scene: nested entry reuses same scene")
+                check(len(proxy.scenes_created) == 1, f"headstamp_scratch_scene: 1 scene created on nested entry (got {len(proxy.scenes_created)})")
+            check(sc_outer.name in bpy.data.scenes, "headstamp_scratch_scene: scene stays alive after inner exit")
+        check(len(bpy.data.scenes) == scenes_before, "headstamp_scratch_scene: scene removed on outer exit")
+
+        # 2. build_layout creates only a single _headstamp_scratch scene across 21 cases.
+        proxy.scenes_created.clear()
+        carts = specs.load_all(keys=["22LR"])
+        scene.build_layout(carts, seed=1)
+        scratch_creations = [n for n in proxy.scenes_created if n == "_headstamp_scratch"]
+        check(
+            len(scratch_creations) == 1,
+            f"build_layout creates exactly 1 _headstamp_scratch scene across 21 cases (got {len(scratch_creations)})",
+        )
+        check(len(bpy.data.scenes) == scenes_before, "build_layout leaves zero orphan scenes")
+
+        # 3. Exception inside headstamp_scratch_scene + stamp_headstamp cleans up everything.
+        proxy.scenes_created.clear()
+        orig_apply = mesh.apply_boolean
+        objs_pre_err = len(bpy.data.objects)
+        meshes_pre_err = len(bpy.data.meshes)
+        cart9 = specs.load_all(keys=["9mm"])[0]
+        cp9 = variation.realize(cart9, variation.copy_seed(1, "9mm", "case", 0), "case")
+        prof = scene.profiles.refine(scene.profiles.case_profile(cp9.case, cp9.crimp), scene.REFINE, outside_only=True)
+        me_err = mesh.lathe("_err_case", prof, mesh.CASE_SEGMENTS)
+        tools_err, region_err = mesh.headstamp_tools(cart9, cp9, scene.random.Random(cp9.headstamp_seed))
+
+        def boom(*a, **kw):
+            raise RuntimeError("injected boolean failure")
+
+        mesh.apply_boolean = boom
+        raised = False
+        try:
+            with mesh.headstamp_scratch_scene():
+                mesh.stamp_headstamp(me_err, tools_err, region=region_err, case=cp9.case)
+        except RuntimeError:
+            raised = True
+        finally:
+            mesh.apply_boolean = orig_apply
+            if me_err.name in bpy.data.meshes:
+                bpy.data.meshes.remove(me_err)
+
+        check(raised, "exception inside stamp_headstamp propagated cleanly")
+        check(len(bpy.data.scenes) == scenes_before, "exception cleanup: zero orphan scenes")
+        check(len(bpy.data.objects) == objs_pre_err, f"exception cleanup: zero orphan objects ({objs_pre_err} -> {len(bpy.data.objects)})")
+        check(len(bpy.data.meshes) == meshes_pre_err, f"exception cleanup: zero orphan meshes ({meshes_pre_err} -> {len(bpy.data.meshes)})")
+        check(mesh._active_scratch_scene is None and mesh._scratch_scene_depth == 0, "exception cleanup: scratch scene state reset")
+    finally:
+        mesh.bpy = orig_mesh_bpy
+        scene.bpy = orig_scene_bpy
+
+
 def main():
     test_case_mesh_isolation_and_polygon_reduction()
     test_upper_body_vertices_untouched()
     test_full_mesh_fallback_stays_isolated()
     test_addon_and_layout_no_temp_scene_links()
+    test_seam_matching_boundary_bins_and_collisions()
+    test_vectorized_boundary_half_edges_equivalence()
+    test_scoped_scratch_scene_reuse_and_cleanup()
     print(f"\n{len(FAILS)} failed" if FAILS else "\nall passed")
     sys.exit(1 if FAILS else 0)
 

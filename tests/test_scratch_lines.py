@@ -270,9 +270,139 @@ def test_indexed_matches_linear_on_realized_308_fired_case():
     assert np.any(me_opt.co_mm != co)
 
 
+def test_theta_seam_wrap_around():
+    """Verify exact equivalence for scratches crossing both 0/2*pi and +-pi seams."""
+    co, nor = _synthetic_cylinder_mesh(z_rings=40, segs=96, r_out=4.5, r_in=3.8, length=16.0, shuffle_seed=7)
+    # Add vertices directly on and infinitesimally below the 0 / 2*pi and +-pi seams
+    seam_thetas = np.array([0.0, -1e-17, -1e-12, 1e-12, math.pi, -math.pi + 1e-12, math.pi - 1e-12])
+    seam_zs = np.linspace(2.0, 14.0, len(seam_thetas))
+    seam_cs, seam_sn = np.cos(seam_thetas), np.sin(seam_thetas)
+    co_extra = np.column_stack([4.5 * seam_cs, 4.5 * seam_sn, seam_zs])
+    nor_extra = np.column_stack([seam_cs, seam_sn, np.zeros_like(seam_cs)])
+    co = np.vstack([co, co_extra])
+    nor = np.vstack([nor, nor_extra])
+
+    scratches = [
+        # Crossing 0 / 2*pi from just below 2*pi
+        variation.Scratch(z=4.0, theta=2.0 * math.pi - 0.02, angle=math.pi / 2, length=3.0, width=0.25, depth=0.05, bend=0.15),
+        # Crossing 0 / 2*pi from just above 0
+        variation.Scratch(z=6.0, theta=0.015, angle=math.pi / 2 - 0.1, length=2.8, width=0.22, depth=0.04, bend=-0.12),
+        # Negative theta and > 2*pi theta crossing seams
+        variation.Scratch(z=8.0, theta=-0.01, angle=1.2, length=3.2, width=0.2, depth=0.035, bend=0.1),
+        variation.Scratch(z=10.0, theta=4.0 * math.pi + 0.01, angle=math.pi / 2, length=2.5, width=0.2, depth=0.04, bend=0.0),
+        # Crossing +-pi seam from both sides
+        variation.Scratch(z=12.0, theta=math.pi - 0.01, angle=math.pi / 2, length=3.5, width=0.28, depth=0.05, bend=0.2),
+        variation.Scratch(z=12.2, theta=-math.pi + 0.01, angle=-math.pi / 2 + 0.2, length=3.0, width=0.24, depth=0.045, bend=-0.15),
+    ]
+
+    me_ref = _FakeMesh(co, nor)
+    me_opt = _FakeMesh(co, nor)
+    _scratch_lines_linear(me_ref, scratches)
+    scratch_lines(me_opt, scratches)
+
+    np.testing.assert_array_equal(me_opt.co_mm, me_ref.co_mm)
+    assert np.any(me_opt.co_mm != co)
+
+
+def test_small_and_zero_radius_tapered_tip():
+    """Verify full-ring fallback and exact equivalence near tapered bullet tips and r == 0 poles."""
+    segs = 64
+    th = np.linspace(0.0, 2.0 * math.pi, segs, endpoint=False)
+    cs, sn = np.cos(th), np.sin(th)
+    co_list = []
+    nor_list = []
+    # Tapered cone from r=4.0 at z=0 down to r=0.05 at z=10, plus a pole vertex at r=0.0
+    for r, z in zip(np.linspace(4.0, 0.05, 40), np.linspace(0.0, 10.0, 40)):
+        co_list.append(np.column_stack([r * cs, r * sn, np.full(segs, z)]))
+        nor_list.append(np.column_stack([cs, sn, np.full(segs, 0.35)]))
+    # Add an outer-facing vertex right at r == 0 (e.g. slightly tilted normal so outside > 0.2)
+    co_list.append(np.array([[0.0, 0.0, 10.1]]))
+    nor_list.append(np.array([[0.5, 0.0, 0.866]]))
+    co = np.vstack(co_list)
+    nor = np.vstack(nor_list)
+
+    scratches = [
+        # Near the very tip where r_min == 0.0 triggers full-ring fallback
+        variation.Scratch(z=10.0, theta=0.5, angle=math.pi / 2, length=2.0, width=0.25, depth=0.04, bend=0.1),
+        # On the narrow taper where dt_reach / r_min >= pi triggers full-ring fallback
+        variation.Scratch(z=9.2, theta=2.1, angle=1.3, length=3.0, width=0.3, depth=0.05, bend=-0.15),
+        # Mid-taper where r_min varies across the z_bin
+        variation.Scratch(z=5.0, theta=-1.0, angle=0.6, length=2.5, width=0.2, depth=0.03, bend=0.08),
+    ]
+
+    me_ref = _FakeMesh(co, nor)
+    me_opt = _FakeMesh(co, nor)
+    _scratch_lines_linear(me_ref, scratches)
+    scratch_lines(me_opt, scratches)
+
+    np.testing.assert_array_equal(me_opt.co_mm, me_ref.co_mm)
+    assert np.any(me_opt.co_mm != co)
+
+
+def test_dense_overlapping_scratches_and_nonpositive_params():
+    """Verify exact np.maximum non-stacking semantics on dense overlapping scratches and skipped invalid scratches."""
+    co, nor = _synthetic_cylinder_mesh(z_rings=60, segs=72, r_out=5.0, r_in=4.0, length=18.0, shuffle_seed=99)
+    rng = np.random.default_rng(12345)
+    scratches = [
+        variation.Scratch(
+            z=float(rng.uniform(4.0, 14.0)),
+            theta=float(rng.uniform(-math.pi, 3.0 * math.pi)),
+            angle=float(rng.uniform(0.0, math.pi)),
+            length=float(rng.uniform(0.5, 4.0)),
+            width=float(rng.uniform(0.1, 0.35)),
+            depth=float(rng.uniform(0.01, 0.06)),
+            bend=float(rng.uniform(-0.3, 0.3)),
+        )
+        for _ in range(250)
+    ]
+    # Add non-positive length, width, and depth scratches (must be skipped cleanly)
+    extra_skipped = [
+        variation.Scratch(z=9.0, theta=0.0, angle=0.0, length=0.0, width=0.2, depth=0.05, bend=0.1),
+        variation.Scratch(z=9.0, theta=0.0, angle=0.0, length=-1.0, width=0.2, depth=0.05, bend=0.1),
+        variation.Scratch(z=9.0, theta=0.0, angle=0.0, length=2.0, width=0.0, depth=0.05, bend=0.1),
+        variation.Scratch(z=9.0, theta=0.0, angle=0.0, length=2.0, width=-0.2, depth=0.05, bend=0.1),
+        variation.Scratch(z=9.0, theta=0.0, angle=0.0, length=2.0, width=0.2, depth=0.0, bend=0.1),
+        variation.Scratch(z=9.0, theta=0.0, angle=0.0, length=2.0, width=0.2, depth=-0.05, bend=0.1),
+    ]
+
+    me_ref = _FakeMesh(co, nor)
+    me_opt = _FakeMesh(co, nor)
+    _scratch_lines_linear(me_ref, scratches)
+    scratch_lines(me_opt, scratches + extra_skipped)
+
+    np.testing.assert_array_equal(me_opt.co_mm, me_ref.co_mm)
+    assert np.any(me_opt.co_mm != co)
+
+
+def test_single_z_planar_ring():
+    """Verify z_span == 0 edge case (all outer vertices at the same z)."""
+    segs = 64
+    th = np.linspace(0.0, 2.0 * math.pi, segs, endpoint=False)
+    cs, sn = np.cos(th), np.sin(th)
+    co = np.column_stack([5.0 * cs, 5.0 * sn, np.full(segs, 7.5)])
+    nor = np.column_stack([cs, sn, np.zeros(segs)])
+    scratches = [
+        variation.Scratch(z=7.5, theta=0.0, angle=math.pi / 2, length=3.0, width=0.25, depth=0.04, bend=0.1),
+        variation.Scratch(z=7.5, theta=math.pi, angle=0.3, length=2.0, width=0.2, depth=0.03, bend=-0.05),
+        variation.Scratch(z=20.0, theta=0.0, angle=0.0, length=1.0, width=0.2, depth=0.03, bend=0.0),
+    ]
+
+    me_ref = _FakeMesh(co, nor)
+    me_opt = _FakeMesh(co, nor)
+    _scratch_lines_linear(me_ref, scratches)
+    scratch_lines(me_opt, scratches)
+
+    np.testing.assert_array_equal(me_opt.co_mm, me_ref.co_mm)
+    assert np.any(me_opt.co_mm != co)
+
+
 if __name__ == "__main__":
     test_indexed_matches_linear_on_synthetic_overlapping_scratches()
     test_edge_cases_empty_and_zero_outer_and_nonpositive_reach()
     test_boundary_z_equals_reach()
     test_indexed_matches_linear_on_realized_308_fired_case()
+    test_theta_seam_wrap_around()
+    test_small_and_zero_radius_tapered_tip()
+    test_dense_overlapping_scratches_and_nonpositive_params()
+    test_single_z_planar_ring()
     print("all passed")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import random
 from dataclasses import dataclass
@@ -1337,19 +1338,46 @@ def _head_cut_height_mm(tools, region, case) -> tuple[float, float]:
 
 def _boundary_half_edges(lv: np.ndarray, ls: np.ndarray, lt: np.ndarray, seam_mask: np.ndarray) -> set[tuple[int, int]]:
     """Directed open-boundary half-edges ``(u, v)`` whose endpoints both lie in ``seam_mask``."""
+    if not ls.size:
+        return set()
     # Only polygons that have at least two vertices in seam_mask can contribute a seam edge.
-    poly_seam = np.add.reduceat(seam_mask[lv].astype(np.int32), ls) >= 2
-    cand: set[tuple[int, int]] = set()
-    for p in np.nonzero(poly_seam)[0]:
-        s = int(ls[p])
-        t = int(lt[p])
-        ring = lv[s : s + t]
-        for i in range(t):
-            u = int(ring[i])
-            v = int(ring[(i + 1) % t])
-            if seam_mask[u] and seam_mask[v]:
-                cand.add((u, v))
-    return {e for e in cand if (e[1], e[0]) not in cand}
+    seam_loops = np.nonzero(seam_mask[lv])[0]
+    if seam_loops.size < 2:
+        return set()
+    p_ids = np.searchsorted(ls, seam_loops, side="right") - 1
+    dup = p_ids[1:] == p_ids[:-1]
+    if not dup.any():
+        return set()
+    p_idx = np.unique(p_ids[:-1][dup])
+
+    p_lt = lt[p_idx]
+    p_ls = np.empty(p_idx.size, dtype=np.int32)
+    p_ls[0] = 0
+    if p_idx.size > 1:
+        np.cumsum(p_lt[:-1], out=p_ls[1:])
+    total_l = int(p_ls[-1] + p_lt[-1])
+
+    rep_starts = np.repeat(ls[p_idx], p_lt)
+    rep_lt = np.repeat(p_lt, p_lt)
+    local_idx = np.arange(total_l, dtype=np.int32) - np.repeat(p_ls, p_lt)
+    next_local = local_idx + 1
+    next_local = np.where(next_local == rep_lt, 0, next_local)
+
+    u = lv[rep_starts + local_idx]
+    v = lv[rep_starts + next_local]
+    both = seam_mask[u] & seam_mask[v]
+    if not both.any():
+        return set()
+
+    u64 = u[both].astype(np.int64, copy=False)
+    v64 = v[both].astype(np.int64, copy=False)
+    fwd = (u64 << 32) | v64
+    uniq_fwd = np.unique(fwd)
+    uu = uniq_fwd >> 32
+    vv = uniq_fwd & 0xFFFFFFFF
+    rev_uniq = (vv << 32) | uu
+    open_mask = ~np.isin(rev_uniq, uniq_fwd, assume_unique=True)
+    return set(zip(uu[open_mask].tolist(), vv[open_mask].tolist()))
 
 
 def _slice_and_cap_head(me: bpy.types.Mesh, z_cut_mm: float, tool_max_z_mm: float):
@@ -1520,6 +1548,105 @@ def _slice_and_cap_head(me: bpy.types.Mesh, z_cut_mm: float, tool_max_z_mm: floa
     return head_me, slice_info
 
 
+_SEAM_GRID_M = 1e-5  # quantization bin width (m) for O(S log S) seam matching
+_SEAM_TOL_M = 1e-6  # exact maximum Euclidean distance (m) for matched seam vertices
+_SEAM_KEY_BIAS = 1 << 20
+_SEAM_KEY_LIMIT = (1 << 20) - 1
+_SEAM_STRUCT_DTYPE = np.dtype([("x", np.int64), ("y", np.int64), ("z", np.int64)])
+
+
+def _quantize_seam_keys(hq: np.ndarray, bq: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Pack 3D quantized integer coordinates into 1D sortable keys."""
+    max_abs = max(int(np.abs(hq).max()), int(np.abs(bq).max()))
+    if max_abs <= _SEAM_KEY_LIMIT:
+        h_keys = ((hq[:, 0] + _SEAM_KEY_BIAS) << 42) | ((hq[:, 1] + _SEAM_KEY_BIAS) << 21) | (hq[:, 2] + _SEAM_KEY_BIAS)
+        b_keys = ((bq[:, 0] + _SEAM_KEY_BIAS) << 42) | ((bq[:, 1] + _SEAM_KEY_BIAS) << 21) | (bq[:, 2] + _SEAM_KEY_BIAS)
+        return h_keys, b_keys
+    return (
+        np.ascontiguousarray(hq, dtype=np.int64).view(_SEAM_STRUCT_DTYPE).ravel(),
+        np.ascontiguousarray(bq, dtype=np.int64).view(_SEAM_STRUCT_DTYPE).ravel(),
+    )
+
+
+def _match_seam_vertices(h_seam_co: np.ndarray, b_seam_co: np.ndarray, tol: float = _SEAM_TOL_M) -> np.ndarray | None:
+    """Match each head seam vertex 1-to-1 to a body seam vertex within ``tol`` metres.
+
+    Uses ``1e-5 m`` grid quantization with sorted NumPy lookups for O(S log S) time and O(S)
+    memory, falling back to exact pairwise squared-distance matching only for vertices that
+    straddle a bin boundary or collide in a bin. Returns index array ``best_j`` or ``None``.
+    """
+    n = len(h_seam_co)
+    if n != len(b_seam_co):
+        return None
+    if n == 0:
+        return np.empty(0, dtype=np.intp)
+
+    h64 = np.asarray(h_seam_co, dtype=np.float64)
+    b64 = np.asarray(b_seam_co, dtype=np.float64)
+    tol2 = tol * tol
+    inv_grid = 1.0 / _SEAM_GRID_M
+
+    hq = np.rint(h64 * inv_grid).astype(np.int64)
+    bq = np.rint(b64 * inv_grid).astype(np.int64)
+    h_keys, b_keys = _quantize_seam_keys(hq, bq)
+
+    b_order = np.argsort(b_keys)
+    b_sorted = b_keys[b_order]
+    b_dup = np.zeros(n, dtype=bool)
+    if n > 1:
+        same = b_sorted[1:] == b_sorted[:-1]
+        b_dup[:-1] |= same
+        b_dup[1:] |= same
+
+    pos = np.searchsorted(b_sorted, h_keys)
+    in_bounds = pos < n
+    pos_clamped = np.minimum(pos, n - 1)
+    key_hit = in_bounds & (b_sorted[pos_clamped] == h_keys) & (~b_dup[pos_clamped])
+
+    best_j = np.full(n, -1, dtype=np.intp)
+    b_matched = np.zeros(n, dtype=bool)
+
+    if key_hit.any():
+        hit_h = np.nonzero(key_hit)[0]
+        cand_j = b_order[pos_clamped[hit_h]]
+        diff_hit = h64[hit_h] - b64[cand_j]
+        d2_hit = np.einsum("ij,ij->i", diff_hit, diff_hit)
+        ok = d2_hit <= tol2
+        if ok.any():
+            ok_h = hit_h[ok]
+            ok_j = cand_j[ok]
+            counts = np.bincount(ok_j, minlength=n)
+            unique_ok = counts[ok_j] == 1
+            if unique_ok.any():
+                matched_h = ok_h[unique_ok]
+                matched_j = ok_j[unique_ok]
+                best_j[matched_h] = matched_j
+                b_matched[matched_j] = True
+
+    unmatched_h = np.nonzero(best_j < 0)[0]
+    if unmatched_h.size:
+        unmatched_b = np.nonzero(~b_matched)[0]
+        if unmatched_b.size != unmatched_h.size:
+            return None
+        diff = h64[unmatched_h][:, None, :] - b64[unmatched_b][None, :, :]
+        d2 = np.einsum("ijk,ijk->ij", diff, diff)
+        sub_best = np.argmin(d2, axis=1)
+        sub_d2 = d2[np.arange(unmatched_h.size), sub_best]
+        if float(sub_d2.max()) > tol2:
+            return None
+        best_j[unmatched_h] = unmatched_b[sub_best]
+
+    if (best_j < 0).any():
+        return None
+    final_diff = h64 - b64[best_j]
+    if float(np.einsum("ij,ij->i", final_diff, final_diff).max()) > tol2:
+        return None
+    # Must be a bijection (every body seam vertex matched exactly once).
+    if np.unique(best_j).size != n:
+        return None
+    return best_j
+
+
 def _restitch_head_and_body(head_stamped: bpy.types.Mesh, slice_info: dict, name: str, materials) -> bpy.types.Mesh | None:
     """Remove temporary cap faces from ``head_stamped``, weld seam vertices onto the untouched upper body,
     and verify a watertight, consistently oriented seam. Returns ``None`` on any mismatch.
@@ -1562,17 +1689,8 @@ def _restitch_head_and_body(head_stamped: bpy.types.Mesh, slice_info: dict, name
         return None
 
     # Match each stamped head seam vertex 1-to-1 to its untouched body seam vertex within 1e-6 m.
-    h_seam_co = h_co[h_seam_orig].astype(np.float64)
-    b_seam_co64 = b_seam_co.astype(np.float64)
-    # Pairwise squared distances (small: ~200-500 seam vertices).
-    diff = h_seam_co[:, None, :] - b_seam_co64[None, :, :]
-    d2 = np.einsum("ijk,ijk->ij", diff, diff)
-    best_j = np.argmin(d2, axis=1)
-    best_d2 = d2[np.arange(h_seam_orig.size), best_j]
-    if float(best_d2.max()) > (1e-6) ** 2:
-        return None
-    # Must be a bijection (every body seam vertex matched exactly once).
-    if np.unique(best_j).size != b_seam_indices.size:
+    best_j = _match_seam_vertices(h_co[h_seam_orig], b_seam_co, tol=_SEAM_TOL_M)
+    if best_j is None:
         return None
 
     # Build combined vertex table: [all body verts (untouched), non-seam kept head verts].
@@ -1623,6 +1741,35 @@ def _restitch_head_and_body(head_stamped: bpy.types.Mesh, slice_info: dict, name
     return out
 
 
+_active_scratch_scene: bpy.types.Scene | None = None
+_scratch_scene_depth: int = 0
+
+
+@contextlib.contextmanager
+def headstamp_scratch_scene():
+    """Reuse a single private ``_headstamp_scratch`` scene across batched headstamp calls.
+
+    Re-entrant: only the outermost entry creates the scratch scene and removes it on exit.
+    """
+    global _active_scratch_scene, _scratch_scene_depth
+    if _scratch_scene_depth == 0:
+        _active_scratch_scene = bpy.data.scenes.new("_headstamp_scratch")
+    _scratch_scene_depth += 1
+    try:
+        yield _active_scratch_scene
+    finally:
+        _scratch_scene_depth -= 1
+        if _scratch_scene_depth == 0:
+            sc = _active_scratch_scene
+            _active_scratch_scene = None
+            if sc is not None:
+                try:
+                    if sc.name in bpy.data.scenes:
+                        bpy.data.scenes.remove(sc)
+                except ReferenceError:
+                    pass
+
+
 def stamp_headstamp(me: bpy.types.Mesh, tools, region=None, case=None) -> tuple[bpy.types.Mesh, str]:
     """Apply headstamp boolean ``tools`` to ``me`` inside a private scratch scene.
 
@@ -1634,7 +1781,8 @@ def stamp_headstamp(me: bpy.types.Mesh, tools, region=None, case=None) -> tuple[
     if not tools:
         return me, "none"
 
-    scratch = bpy.data.scenes.new("_headstamp_scratch")
+    owns_scratch = _active_scratch_scene is None
+    scratch = bpy.data.scenes.new("_headstamp_scratch") if owns_scratch else _active_scratch_scene
     temp_objs: list[bpy.types.Object] = []
     temp_meshes: list[bpy.types.Mesh] = []
     base_name = me.name
@@ -1685,7 +1833,8 @@ def stamp_headstamp(me: bpy.types.Mesh, tools, region=None, case=None) -> tuple[
         for tool_me, _ in tools:
             if tool_me.name in bpy.data.meshes:
                 bpy.data.meshes.remove(tool_me)
-        bpy.data.scenes.remove(scratch)
+        if owns_scratch and scratch.name in bpy.data.scenes:
+            bpy.data.scenes.remove(scratch)
 
 
 def soften(me: bpy.types.Mesh, region, iterations: int = 5, factor: float = 0.5) -> None:

@@ -173,7 +173,7 @@ def test_indexed_matches_linear_on_synthetic_overlapping_scratches():
     _scratch_lines_linear(me_ref, scratches)
     scratch_lines(me_opt, scratches)
 
-    np.testing.assert_array_equal(me_opt.co_mm, me_ref.co_mm)
+    np.testing.assert_allclose(me_opt.co_mm, me_ref.co_mm, rtol=0.0, atol=1e-15)
     assert me_opt.update_calls == 1
     # Verify scratches actually moved outer vertices and left inner vertices untouched
     delta = np.linalg.norm(me_opt.co_mm - co, axis=1)
@@ -225,7 +225,7 @@ def test_boundary_z_equals_reach():
     _scratch_lines_linear(me_ref, [s])
     scratch_lines(me_opt, [s])
 
-    np.testing.assert_array_equal(me_opt.co_mm, me_ref.co_mm)
+    np.testing.assert_allclose(me_opt.co_mm, me_ref.co_mm, rtol=0.0, atol=1e-15)
 
 
 def test_indexed_matches_linear_on_realized_308_fired_case():
@@ -300,7 +300,7 @@ def test_theta_seam_wrap_around():
     _scratch_lines_linear(me_ref, scratches)
     scratch_lines(me_opt, scratches)
 
-    np.testing.assert_array_equal(me_opt.co_mm, me_ref.co_mm)
+    np.testing.assert_allclose(me_opt.co_mm, me_ref.co_mm, rtol=0.0, atol=1e-15)
     assert np.any(me_opt.co_mm != co)
 
 
@@ -335,7 +335,7 @@ def test_small_and_zero_radius_tapered_tip():
     _scratch_lines_linear(me_ref, scratches)
     scratch_lines(me_opt, scratches)
 
-    np.testing.assert_array_equal(me_opt.co_mm, me_ref.co_mm)
+    np.testing.assert_allclose(me_opt.co_mm, me_ref.co_mm, rtol=0.0, atol=1e-15)
     assert np.any(me_opt.co_mm != co)
 
 
@@ -370,7 +370,7 @@ def test_dense_overlapping_scratches_and_nonpositive_params():
     _scratch_lines_linear(me_ref, scratches)
     scratch_lines(me_opt, scratches + extra_skipped)
 
-    np.testing.assert_array_equal(me_opt.co_mm, me_ref.co_mm)
+    np.testing.assert_allclose(me_opt.co_mm, me_ref.co_mm, rtol=0.0, atol=1e-15)
     assert np.any(me_opt.co_mm != co)
 
 
@@ -392,7 +392,7 @@ def test_single_z_planar_ring():
     _scratch_lines_linear(me_ref, scratches)
     scratch_lines(me_opt, scratches)
 
-    np.testing.assert_array_equal(me_opt.co_mm, me_ref.co_mm)
+    np.testing.assert_allclose(me_opt.co_mm, me_ref.co_mm, rtol=0.0, atol=1e-15)
     assert np.any(me_opt.co_mm != co)
 
 

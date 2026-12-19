@@ -395,6 +395,62 @@ def test_deform_surface_call_counts_and_edge_cases():
     assert len(me_zero_s.update_calls) == 1
 
 
+def test_deform_surface_single_sort_and_no_co_copy():
+    """deform_surface runs at most one spatial sort per mesh with both flats and scratches,
+    performs zero co0.copy() full-array duplicates, and sorts only outward vertices on scratches-only calls."""
+    import inspect
+
+    cart = next(c for c in CARTS if c.key == "308")
+    cp = variation.realize(cart, variation.copy_seed(1, "308", "fired", 3), "fired")
+    assert cp.case_flats and cp.case_scratches
+    me_base, _ = _build_case_stub(cp)
+    n = len(me_base.vertices)
+
+    real_np = mesh_mod.np
+    sort_sizes: list[int] = []
+    copy_calls = 0
+
+    class _SortAndCopyCounter:
+        def __getattr__(self, name):
+            return getattr(real_np, name)
+
+        def argsort(self, a, *args, **kwargs):
+            sort_sizes.append(int(real_np.asarray(a).size))
+            return real_np.argsort(a, *args, **kwargs)
+
+        def lexsort(self, keys, *args, **kwargs):
+            sort_sizes.append(int(real_np.asarray(keys[0]).size))
+            return real_np.lexsort(keys, *args, **kwargs)
+
+        def copy(self, a, *args, **kwargs):
+            nonlocal copy_calls
+            copy_calls += 1
+            return real_np.copy(a, *args, **kwargs)
+
+    # 1. Combined flats + scratches: at most 1 spatial sort and zero co.copy()
+    mesh_mod.np = _SortAndCopyCounter()
+    try:
+        mesh_mod.deform_surface(me_base.clone(), cp.case_flats, cp.case_scratches)
+    finally:
+        mesh_mod.np = real_np
+
+    assert len(sort_sizes) == 1, f"expected 1 spatial sort for flats+scratches, got {len(sort_sizes)}: {sort_sizes}"
+    assert copy_calls == 0, f"expected 0 np.copy calls, got {copy_calls}"
+    src = inspect.getsource(mesh_mod.deform_surface)
+    assert "co.copy()" not in src, "co.copy() full-array duplicate must not appear in deform_surface"
+
+    # 2. Scratches-only fast path: 1 spatial sort over outward vertices only (< n)
+    sort_sizes.clear()
+    mesh_mod.np = _SortAndCopyCounter()
+    try:
+        mesh_mod.deform_surface(me_base.clone(), (), cp.case_scratches)
+    finally:
+        mesh_mod.np = real_np
+
+    assert len(sort_sizes) == 1, f"expected 1 spatial sort for scratches-only, got {len(sort_sizes)}"
+    assert sort_sizes[0] < n, f"scratches-only fast path sorted all {sort_sizes[0]} vertices instead of outward subset (< {n})"
+
+
 def test_deform_surface_equivalence_all_9_cartridges():
     """Across all 9 cartridges at seed=1, deform_surface matches sequential press_flats + scratch_lines."""
     max_seq_diff_mm = 0.0

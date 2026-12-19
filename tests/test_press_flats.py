@@ -448,14 +448,15 @@ def test_empty_flats_and_empty_mesh():
 
 
 def test_regression_no_full_mesh_scan():
-    """Count vertices scanned per flat on 308.fired.3.case and fail if full-mesh scans return."""
+    """Verify wave-batched CSR pruning keeps scanned vertex budget well below full-mesh scans."""
     cart = _catalog_carts()["308"]
     cp = variation.realize(cart, variation.copy_seed(1, "308", "fired", 3), "fired")
     me = _build_case_mesh(cp)
     n = len(me.vertices)
     n_flats = len(cp.case_flats)
 
-    einsum_counts: list[int] = []
+    einsum_calls = 0
+    arange_counts: list[int] = []
     abs_counts: list[int] = []
     full_argmax_or_where: list[int] = []
     cross_calls = 0
@@ -484,9 +485,14 @@ def test_regression_no_full_mesh_scan():
             return real_np.cross(*args, **kwargs)
 
         def einsum(self, subscripts, *operands, **kwargs):
-            if subscripts == "ij,ij->i" and operands:
-                einsum_counts.append(int(operands[0].shape[0]))
+            nonlocal einsum_calls
+            einsum_calls += 1
             return real_np.einsum(subscripts, *operands, **kwargs)
+
+        def arange(self, *args, **kwargs):
+            out = real_np.arange(*args, **kwargs)
+            arange_counts.append(int(out.size))
+            return out
 
         def abs(self, x, *args, **kwargs):
             if isinstance(x, real_np.ndarray) and x.ndim == 1:
@@ -512,13 +518,57 @@ def test_regression_no_full_mesh_scan():
     assert not full_argmax_or_where, f"full-mesh argmax/where detected: {full_argmax_or_where[:5]}"
     assert cross_calls == 0, f"per-flat np.cross calls returned: {cross_calls}"
     assert norm_calls == 0, f"per-flat np.linalg.norm calls returned: {norm_calls}"
-    assert len(einsum_counts) == n_flats, f"expected {n_flats} candidate scans, got {len(einsum_counts)}"
-    avg_cand = sum(einsum_counts) / len(einsum_counts)
-    avg_abs = sum(abs_counts) / len(abs_counts)
-    # Circumferential sector pruning must keep Stage 2 well below a full 360-degree z-band scan.
-    assert avg_cand < 0.015 * n, f"Stage 2 circumferential pruning regressed: avg {avg_cand:.1f} / {n} ({100 * avg_cand / n:.2f}%)"
-    assert avg_abs < 0.01 * n, f"Stage 1 circumferential pruning regressed: avg {avg_abs:.1f} / {n} ({100 * avg_abs / n:.2f}%)"
-    assert max(einsum_counts) < 0.30 * n, f"single flat scanned {max(einsum_counts)} / {n} vertices"
+    assert einsum_calls == 0, f"per-flat np.einsum calls returned: {einsum_calls}"
+    assert arange_counts, "expected wave-batched CSR span expansion"
+    avg_scanned = sum(arange_counts) / n_flats
+    avg_abs = sum(abs_counts) / n_flats
+    # Unified 2D CSR pruning must keep total scanned vertices per flat well below a full-mesh scan.
+    assert avg_scanned < 0.025 * n, f"CSR span pruning regressed: avg {avg_scanned:.1f} / {n} ({100 * avg_scanned / n:.2f}%)"
+    assert avg_abs < 0.02 * n, f"Stage 1 anchor pruning regressed: avg {avg_abs:.1f} / {n} ({100 * avg_abs / n:.2f}%)"
+
+
+def test_mixed_wobble_harmonics_and_collision_fallback():
+    """Verify arbitrary wobble harmonic counts in one wave and intra-wave collision fallback."""
+    pts = []
+    nors = []
+    for z in np.linspace(0.0, 20.0, 80):
+        for k in range(64):
+            t = 2 * math.pi * k / 64
+            pts.append((5.0 * math.cos(t), 5.0 * math.sin(t), float(z)))
+            nors.append((math.cos(t), math.sin(t), 0.0))
+    co = np.array(pts, dtype=np.float64) * mesh.MM
+    nor = np.array(nors, dtype=np.float64)
+    me = FakeMesh(co, nor)
+
+    # Disjoint flats with 0, 1, 2, and 4 wobble harmonics (batched in the same wave)
+    mixed_wobble = [
+        _make_flat(z=3.0, theta=0.0, radius=0.8, wobble=()),
+        _make_flat(z=7.0, theta=1.5, radius=0.8, wobble=((2, 0.1, 0.3),)),
+        _make_flat(z=11.0, theta=3.0, radius=0.8, wobble=((2, 0.08, 0.5), (3, 0.05, 1.2))),
+        _make_flat(z=15.0, theta=4.5, radius=0.8, wobble=((2, 0.07, 0.1), (3, 0.05, 0.8), (4, 0.04, 1.7), (5, 0.03, 2.4))),
+    ]
+    _assert_equivalent(me, mixed_wobble, "mixed_wobble_harmonics")
+
+    # Tapered cylinder with an overhanging flange so r_est > local r forces an intra-wave collision fallback
+    pts_c = []
+    nors_c = []
+    for z in np.linspace(0.0, 10.0, 50):
+        r = 1.0 if z < 9.5 else 8.0
+        for k in range(48):
+            t = 2 * math.pi * k / 48
+            pts_c.append((r * math.cos(t), r * math.sin(t), float(z)))
+            nors_c.append((math.cos(t), math.sin(t), 0.0))
+    # Add outer ring at z=5 with r=8 so row_r_max is 8 while another cluster at z=5 has r=1
+    for k in range(48):
+        t = 2 * math.pi * k / 48
+        pts_c.append((8.0 * math.cos(t), 8.0 * math.sin(t), 5.0))
+        nors_c.append((math.cos(t), math.sin(t), 0.0))
+    me_c = FakeMesh(np.array(pts_c, dtype=np.float64) * mesh.MM, np.array(nors_c, dtype=np.float64))
+    colliding = [
+        _make_flat(z=5.0, theta=0.0, radius=1.2, max_depth=0.2, strength=1.0),
+        _make_flat(z=5.0, theta=0.5, radius=1.2, max_depth=0.2, strength=1.0),
+    ]
+    _assert_equivalent(me_c, colliding, "intra_wave_collision_fallback")
 
 
 def test_angular_wraparound_equivalence():

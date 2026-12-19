@@ -278,13 +278,168 @@ def micro_relief(me: bpy.types.Mesh, amount: float, seed: int, edges=(), waves: 
     me.update()
 
 
+def _run_scratches_on_csr(
+    scratches,
+    z_grid: np.ndarray,
+    r_grid: np.ndarray,
+    th_grid: np.ndarray,
+    offsets_list: list[int],
+    r_min_list: list[float],
+    z_min: float,
+    z_max: float,
+    nz: int,
+    inv_dz: float,
+    n_th: int,
+    z_slack: float = 0.0,
+    xy_slack: float = 0.0,
+) -> np.ndarray:
+    """Evaluate all ``scratches`` on a 2D ``(z_bin, th_bin)`` outward CSR grid."""
+    two_pi = 2.0 * math.pi
+    pi = math.pi
+    inv_dth = n_th / two_pi
+    disp_out = np.zeros(len(z_grid))
+
+    starts: list[int] = []
+    lengths: list[int] = []
+    s_indices: list[int] = []
+    s_params: list[tuple[float, ...]] = []
+    batch_total = 0
+    chunk_cap = 262_144
+
+    def _flush() -> None:
+        nonlocal batch_total
+        if not starts:
+            return
+        st = np.asarray(starts, dtype=np.intp)
+        ln = np.asarray(lengths, dtype=np.intp)
+        si = np.asarray(s_indices, dtype=np.intp)
+        vidx = np.arange(batch_total, dtype=np.intp)
+        cum = np.cumsum(ln)
+        vidx += np.repeat(st - (cum - ln), ln)
+        sidx = np.repeat(si, ln)
+
+        params = np.asarray(s_params, dtype=np.float64)
+        dz = z_grid[vidx] - params[sidx, 0]
+        dt = ((th_grid[vidx] - params[sidx, 1] + pi) % two_pi - pi) * r_grid[vidx]
+        mask = (np.abs(dz) < params[sidx, 2]) & (np.abs(dt) < params[sidx, 3])
+        if mask.any():
+            v_m = vidx[mask]
+            s_m = sidx[mask]
+            dz_m = dz[mask]
+            dt_m = dt[mask]
+            ca_m = params[s_m, 4]
+            sa_m = params[s_m, 5]
+            hl_m = params[s_m, 6]
+            w_m = params[s_m, 7]
+            d_m = params[s_m, 8]
+            b_m = params[s_m, 9]
+            x = (dz_m * ca_m + dt_m * sa_m) / hl_m  # -1..1 along
+            one_m_x2 = 1.0 - x * x
+            across = (dt_m * ca_m - dz_m * sa_m) - b_m * one_m_x2
+            groove = (np.maximum(0.0, 1.0 - np.abs(across) / w_m) ** 1.5) * np.sqrt(np.maximum(0.0, one_m_x2))
+            pos = groove > 0.0
+            if pos.any():
+                np.maximum.at(disp_out, v_m[pos], d_m[pos] * groove[pos])
+
+        starts.clear()
+        lengths.clear()
+        s_indices.clear()
+        s_params.clear()
+        batch_total = 0
+
+    for s in scratches:
+        length = s.length
+        width = s.width
+        depth = s.depth
+        if length <= 0.0 or width <= 0.0 or depth <= 0.0:
+            continue
+        half_len = length / 2
+        bend = s.bend
+        cross_lim = width + abs(bend)
+        ca, sa = math.cos(s.angle), math.sin(s.angle)
+        z_reach = half_len * abs(ca) + cross_lim * abs(sa) + 1e-9
+        dt_reach = half_len * abs(sa) + cross_lim * abs(ca) + 1e-9
+        z_search = z_reach + z_slack
+        sz = s.z
+        if sz + z_search < z_min or sz - z_search > z_max:
+            continue
+        if nz == 1:
+            iz0 = 0
+            iz1 = 0
+        else:
+            iz0 = int(math.floor((sz - z_search - z_min) * inv_dz))
+            iz1 = int(math.floor((sz + z_search - z_min) * inv_dz))
+            if iz0 < 0:
+                iz0 = 0
+            if iz1 >= nz:
+                iz1 = nz - 1
+            if iz0 > iz1:
+                continue
+        s_theta = s.theta
+        s_th = s_theta % two_pi
+        p_idx = len(s_params)
+        added = False
+
+        for iz in range(iz0, iz1 + 1):
+            row_start = iz * n_th
+            row_end = row_start + n_th
+            a_all = offsets_list[row_start]
+            b_all = offsets_list[row_end]
+            if a_all == b_all:
+                continue
+            rm = r_min_list[iz]
+            if rm <= 0.0 or (xy_slack > 0.0 and rm <= xy_slack):
+                a0, b0_off, a1, b1_off = a_all, b_all, 0, 0
+            else:
+                dth_reach = dt_reach / rm + (math.asin(xy_slack / rm) if xy_slack > 0.0 else 0.0) + 1e-12
+                if dth_reach >= pi:
+                    a0, b0_off, a1, b1_off = a_all, b_all, 0, 0
+                else:
+                    b0 = int(math.floor((s_th - dth_reach) * inv_dth))
+                    b1 = int(math.floor((s_th + dth_reach) * inv_dth))
+                    if b1 - b0 + 1 >= n_th:
+                        a0, b0_off, a1, b1_off = a_all, b_all, 0, 0
+                    else:
+                        it0 = b0 % n_th
+                        it1 = b1 % n_th
+                        if it0 <= it1:
+                            a0 = offsets_list[row_start + it0]
+                            b0_off = offsets_list[row_start + it1 + 1]
+                            a1 = b1_off = 0
+                        else:
+                            a0 = offsets_list[row_start + it0]
+                            b0_off = b_all
+                            a1 = a_all
+                            b1_off = offsets_list[row_start + it1 + 1]
+            if b0_off > a0:
+                starts.append(a0)
+                ln0 = b0_off - a0
+                lengths.append(ln0)
+                s_indices.append(p_idx)
+                batch_total += ln0
+                added = True
+            if b1_off > a1:
+                starts.append(a1)
+                ln1 = b1_off - a1
+                lengths.append(ln1)
+                s_indices.append(p_idx)
+                batch_total += ln1
+                added = True
+        if added:
+            s_params.append((sz, s_theta, z_reach, dt_reach, ca, sa, half_len, width, depth, bend))
+            if batch_total >= chunk_cap:
+                _flush()
+    _flush()
+    return disp_out
+
+
 def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
     """Apply ``flats`` and ``scratches`` in one buffer roundtrip and one ``me.update()``.
 
-    Reads vertex coordinates and normals once, computes polar coordinates and the outward
-    normal mask once, runs ``flats`` before ``scratches`` (recomputing ``r`` and ``th`` only
-    for vertices displaced by flats and widening the scratch Z-search window by ``z_slack``),
-    then writes coordinates back once.
+    Reads vertex coordinates and normals once, builds one shared 2D ``(z, theta)`` CSR spatial
+    grid (or an outward-only CSR grid when only ``scratches`` are given), batches non-overlapping
+    ``flats`` into order-preserving waves over contiguous SoA buffers, refreshes moved outward
+    vertices before reusing the outward CSR sub-index for ``scratches``, then scatters back once.
     """
     if not flats and not scratches:
         return
@@ -300,274 +455,21 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
     r = np.hypot(co[:, 0], co[:, 1])
     th = np.arctan2(co[:, 1], co[:, 0])
     outward = nor[:, 0] * np.cos(th) + nor[:, 1] * np.sin(th) > 0.2
-    z_slack = 0.0
 
-    if flats:
-        ztop = co[:, 2].max()
-        co0 = co.copy()
-        z0 = co0[:, 2]
+    two_pi = 2.0 * math.pi
+    pi = math.pi
+    n_th = 64
+    inv_dth = n_th / two_pi
+    dth_cell = two_pi / n_th
 
-        # Partition vertices into M uniform angular sectors over [-pi, pi], sorted by z0 within each sector.
-        n_sec = 32
-        two_pi = 2.0 * math.pi
-        sector_w = two_pi / n_sec
-        half_w = 0.5 * sector_w
-        inv_sector_w = n_sec / two_pi
-        sec_centers = tuple(-math.pi + (s + 0.5) * sector_w for s in range(n_sec))
-
-        sec = np.clip(np.floor((th + np.pi) * inv_sector_w).astype(np.intp), 0, n_sec - 1)
-        order = np.lexsort((z0, sec))
-        z_sec = z0[order]
-        nor_sec = nor[order]
-        sec_offsets = np.empty(n_sec + 1, dtype=np.intp)
-        sec_offsets[0] = 0
-        np.cumsum(np.bincount(sec, minlength=n_sec), out=sec_offsets[1:])
-        all_idx = [order[sec_offsets[s] : sec_offsets[s + 1]] for s in range(n_sec)]
-        all_z = [z_sec[sec_offsets[s] : sec_offsets[s + 1]] for s in range(n_sec)]
-        all_nor = [nor_sec[sec_offsets[s] : sec_offsets[s + 1]] for s in range(n_sec)]
-
-        out_mask = outward[order]
-        out_order = order[out_mask]
-        if len(out_order):
-            z_out = z_sec[out_mask]
-            r_out = r[out_order]
-            r_clip_out = np.maximum(r_out, 0.5)
-            th_out = th[out_order]
-            out_offsets = np.empty(n_sec + 1, dtype=np.intp)
-            out_offsets[0] = 0
-            np.cumsum(np.bincount(sec[out_order], minlength=n_sec), out=out_offsets[1:])
-            out_s_idx = [out_order[out_offsets[s] : out_offsets[s + 1]] for s in range(n_sec)]
-            out_s_z = [z_out[out_offsets[s] : out_offsets[s + 1]] for s in range(n_sec)]
-            out_s_r = [r_out[out_offsets[s] : out_offsets[s + 1]] for s in range(n_sec)]
-            out_s_rclip = [r_clip_out[out_offsets[s] : out_offsets[s + 1]] for s in range(n_sec)]
-            out_s_th = [th_out[out_offsets[s] : out_offsets[s + 1]] for s in range(n_sec)]
-            out_r_max = [float(a.max()) if len(a) else -math.inf for a in out_s_r]
-            out_r_min_clip = [float(a.min()) if len(a) else 0.5 for a in out_s_rclip]
-            r_max = float(r_out.max())
-        else:
-            out_s_idx = out_s_z = out_s_r = out_s_rclip = out_s_th = ()
-            out_r_max = out_r_min_clip = ()
-            r_max = 0.0
-
-        track_moved = bool(scratches) and bool(len(out_order))
-        moved = np.zeros(n, dtype=bool) if track_moved else None
-        xy_slack = 0.0
-        xy_slack_sq = 0.0
-        half_sec = n_sec // 2
-        for f in flats:
-            if f.z >= ztop - 0.05:  # a flattened tip
-                z_thresh = ztop - 2.0 * z_slack - 1e-6
-                best_z = -math.inf
-                best_i = -1
-                for s in range(n_sec):
-                    zs_sec = all_z[s]
-                    if not len(zs_sec):
-                        continue
-                    lo = int(zs_sec.searchsorted(z_thresh, side="left"))
-                    if lo >= len(zs_sec):
-                        continue
-                    sub = all_idx[s][lo:]
-                    zs = co[sub, 2]
-                    z_cur = float(zs.max())
-                    if best_i < 0 or z_cur > best_z:
-                        best_z = z_cur
-                        best_i = int(sub[zs == z_cur].min())
-                    elif z_cur == best_z:
-                        cand_i = int(sub[zs == z_cur].min())
-                        if cand_i < best_i:
-                            best_i = cand_i
-                i = best_i
-            elif not len(out_order):
-                i = 0
-            else:  # the outside vertex nearest (z, theta)
-                ft = ((f.theta + math.pi) % two_pi) - math.pi
-                s0 = int((ft + math.pi) * inv_sector_w) % n_sec
-                best_score = -math.inf
-                best_i = -1
-                w = 0.5 + z_slack
-                z_s0 = out_s_z[s0]
-                if len(z_s0):
-                    lo = int(z_s0.searchsorted(f.z - w, side="left"))
-                    hi = int(z_s0.searchsorted(f.z + w, side="right"))
-                    if lo == hi:
-                        lo, hi = 0, len(z_s0)
-                        sub = out_s_idx[s0]
-                        arc = np.abs((out_s_th[s0] - f.theta + np.pi) % two_pi - np.pi) * out_s_rclip[s0]
-                        scores = out_s_r[s0] - 5.0 * (np.abs(co[sub, 2] - f.z) + arc)
-                        best_score = float(scores.max())
-                        best_i = int(sub[scores == best_score].min())
-                    else:
-                        sub = out_s_idx[s0][lo:hi]
-                        arc = np.abs((out_s_th[s0][lo:hi] - f.theta + np.pi) % two_pi - np.pi) * out_s_rclip[s0][lo:hi]
-                        scores = out_s_r[s0][lo:hi] - 5.0 * (np.abs(co[sub, 2] - f.z) + arc)
-                        best_score = float(scores.max())
-                        best_i = int(sub[scores == best_score].min())
-                        req_w = z_slack + max(0.0, (out_r_max[s0] - best_score) / 5.0) + 1e-6
-                        if req_w > w:
-                            lo = int(z_s0.searchsorted(f.z - req_w, side="left"))
-                            hi = int(z_s0.searchsorted(f.z + req_w, side="right"))
-                            sub = out_s_idx[s0][lo:hi]
-                            arc = np.abs((out_s_th[s0][lo:hi] - f.theta + np.pi) % two_pi - np.pi) * out_s_rclip[s0][lo:hi]
-                            scores = out_s_r[s0][lo:hi] - 5.0 * (np.abs(co[sub, 2] - f.z) + arc)
-                            best_score = float(scores.max())
-                            best_i = int(sub[scores == best_score].min())
-                for d in range(1, half_sec + 1):
-                    if best_i >= 0 and r_max - 2.5 * (d - 1) * sector_w < best_score - 1e-9:
-                        break
-                    s_pair = ((s0 + d) % n_sec,) if d == half_sec else ((s0 + d) % n_sec, (s0 - d) % n_sec)
-                    for s in s_pair:
-                        z_s = out_s_z[s]
-                        if not len(z_s):
-                            continue
-                        d_center = abs(((sec_centers[s] - ft + math.pi) % two_pi) - math.pi)
-                        dth_min = max(0.0, d_center - half_w - 1e-9)
-                        sec_ub = out_r_max[s] - 5.0 * dth_min * out_r_min_clip[s]
-                        if best_i >= 0 and sec_ub < best_score - 1e-9:
-                            continue
-                        if best_i >= 0:
-                            req_w = z_slack + max(0.0, (sec_ub - best_score) / 5.0) + 1e-6
-                            lo = int(z_s.searchsorted(f.z - req_w, side="left"))
-                            hi = int(z_s.searchsorted(f.z + req_w, side="right"))
-                        else:
-                            lo, hi = 0, len(z_s)
-                        if lo >= hi:
-                            continue
-                        sub = out_s_idx[s][lo:hi]
-                        arc = np.abs((out_s_th[s][lo:hi] - f.theta + np.pi) % two_pi - np.pi) * out_s_rclip[s][lo:hi]
-                        scores = out_s_r[s][lo:hi] - 5.0 * (np.abs(co[sub, 2] - f.z) + arc)
-                        s_best = float(scores.max())
-                        if best_i < 0 or s_best > best_score:
-                            best_score = s_best
-                            best_i = int(sub[scores == s_best].min())
-                        elif s_best == best_score:
-                            cand_i = int(sub[scores == s_best].min())
-                            if cand_i < best_i:
-                                best_i = cand_i
-                i = best_i
-            # Inline 3D tangent-frame math (avoids per-flat 3-element np.cross / np.linalg.norm overhead)
-            cx, cy, cz = float(co[i, 0]), float(co[i, 1]), float(co[i, 2])
-            c = np.array((cx, cy, cz))
-            nx, ny, nz = float(nor[i, 0]), float(nor[i, 1]), float(nor[i, 2])
-            n_len = math.sqrt(nx * nx + ny * ny + nz * nz)
-            inv_n = 1.0 / (n_len if n_len > 1e-9 else 1e-9)
-            n0x, n0y, n0z = nx * inv_n, ny * inv_n, nz * inv_n
-            sx, sy = math.cos(f.tilt_dir), math.sin(f.tilt_dir)
-            if abs(n0x * sx + n0y * sy) < 0.9:
-                tx, ty, tz = -n0z * sy, n0z * sx, n0x * sy - n0y * sx
-            else:
-                tx, ty, tz = n0y, -n0x, 0.0
-            t_len = math.sqrt(tx * tx + ty * ty + tz * tz)
-            inv_t = 1.0 / (t_len if t_len > 1e-9 else 1e-9)
-            tx, ty, tz = tx * inv_t, ty * inv_t, tz * inv_t
-            ct, st = math.cos(f.tilt), math.sin(f.tilt)
-            nrmx = ct * n0x + st * tx
-            nrmy = ct * n0y + st * ty
-            nrmz = ct * n0z + st * tz
-            e1x, e1y, e1z = -nrmz * nrmx, -nrmz * nrmy, 1.0 - nrmz * nrmz  # footprint axes: along the part, around it
-            e1_len = math.sqrt(e1x * e1x + e1y * e1y + e1z * e1z)
-            if e1_len < 0.1:
-                e1x, e1y, e1z = 0.0, nrmz, -nrmy
-                e1_len = math.sqrt(e1y * e1y + e1z * e1z)
-            inv_e1 = 1.0 / e1_len
-            e1x, e1y, e1z = e1x * inv_e1, e1y * inv_e1, e1z * inv_e1
-            e2x = nrmy * e1z - nrmz * e1y
-            e2y = nrmz * e1x - nrmx * e1z
-            e2z = nrmx * e1y - nrmy * e1x
-            nrm = np.array((nrmx, nrmy, nrmz))
-            e1 = np.array((e1x, e1y, e1z))
-            e2 = np.array((e2x, e2y, e2z))
-
-            r_bound = 1.25 * f.radius
-            half_z = r_bound + z_slack + 1e-6
-            z_lo = cz - half_z
-            z_hi = cz + half_z
-            r_c = math.hypot(cx, cy)
-            r_xy = r_bound + xy_slack + 1e-6
-            if r_c > r_xy:
-                th_c = math.atan2(cy, cx)
-                dth = math.asin(r_xy / r_c)
-                s_lo = math.floor((th_c - dth + math.pi) * inv_sector_w)
-                s_hi = math.floor((th_c + dth + math.pi) * inv_sector_w)
-                if s_hi - s_lo + 1 >= n_sec:
-                    sectors = range(n_sec)
-                else:
-                    sectors = [s % n_sec for s in range(s_lo, s_hi + 1)]
-            else:
-                sectors = range(n_sec)
-
-            idx_parts = []
-            nor_parts = []
-            for s in sectors:
-                z_s = all_z[s]
-                if not len(z_s):
-                    continue
-                lo = int(z_s.searchsorted(z_lo, side="left"))
-                hi = int(z_s.searchsorted(z_hi, side="right"))
-                if lo < hi:
-                    idx_parts.append(all_idx[s][lo:hi])
-                    nor_parts.append(all_nor[s][lo:hi])
-            if not idx_parts:
-                continue
-            if len(idx_parts) == 1:
-                band = idx_parts[0]
-                nor_band = nor_parts[0]
-            else:
-                band = np.concatenate(idx_parts)
-                nor_band = np.concatenate(nor_parts)
-            rel_band = co[band] - c
-            mask = (np.einsum("ij,ij->i", rel_band, rel_band) < r_bound * r_bound) & (nor_band @ nrm > 0.6)
-            if not mask.any():
-                continue
-            cand = band[mask]
-            rel = rel_band[mask]
-            along = rel @ nrm
-            x, y = rel @ e1, rel @ e2
-            co_, so_ = math.cos(f.orient), math.sin(f.orient)
-            xr, yr = x * co_ + y * so_, (y * co_ - x * so_) * f.aspect
-            psi = np.arctan2(yr, xr)
-            outline = 1.0 + sum(a * np.cos(k * psi + ph) for k, a, ph in f.wobble)
-            s = np.hypot(xr, yr) / f.radius / np.maximum(outline, 0.4)
-            inside = s < 1.0
-            if not inside.any():
-                continue
-            cap = min(f.max_depth, FLAT_DEPTH * f.radius) / max(f.strength, 1e-3)
-            h = np.maximum(along - max(along[inside].min(), -cap), 0.0)  # height above the plane
-            dish = f.cup * h[inside].max() * np.clip(1 - s * s, 0.0, 1.0)
-            u = np.clip((1.0 - s) / 0.35, 0.0, 1.0)
-            disp = f.strength * (h + dish) * u * u * (3 - 2 * u)
-            co[cand] -= disp[:, None] * nrm
-            delta = co[cand] - co0[cand]
-            dxy_sq = float((delta[:, 0] * delta[:, 0] + delta[:, 1] * delta[:, 1]).max())
-            if dxy_sq > xy_slack_sq:
-                xy_slack_sq = dxy_sq
-                xy_slack = math.sqrt(dxy_sq)
-            dz = float(np.abs(delta[:, 2]).max())
-            if dz > z_slack:
-                z_slack = dz
-            if track_moved:
-                moved[cand[inside]] = True
-        if track_moved:
-            moved_idx = np.nonzero(moved)[0]
-            if moved_idx.size:
-                r[moved_idx] = np.hypot(co[moved_idx, 0], co[moved_idx, 1])
-                th[moved_idx] = np.arctan2(co[moved_idx, 1], co[moved_idx, 0])
-                r_out = r[out_order]
-                th_out = th[out_order]
-    else:
+    if not flats:
         out_order = np.nonzero(outward)[0]
         if not len(out_order):
             return
-        z_out = co[out_order, 2]
-        r_out = r[out_order]
-        th_out = th[out_order]
+        z_raw = co[out_order, 2]
+        r_raw = r[out_order]
+        th_raw = th[out_order]
 
-    if scratches and len(out_order):
-        z_raw = co[out_order, 2] if z_slack > 0.0 else z_out
-        r_raw = r_out
-        th_raw = th_out
-
-        two_pi = 2.0 * math.pi
-        pi = math.pi
         z_min = float(z_raw.min())
         z_max = float(z_raw.max())
         z_span = z_max - z_min
@@ -581,9 +483,7 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
             inv_dz = 0.0
             z_bin = np.zeros(len(out_order), dtype=np.int32)
 
-        n_th = 64
-        inv_dth = n_th / two_pi
-        th_pos = np.where(th_raw < 0.0, th_raw + two_pi, th_raw)
+        th_pos = th_raw % two_pi
         th_bin = (th_pos * inv_dth).astype(np.int32)
         th_bin[th_bin >= n_th] = 0
 
@@ -592,7 +492,7 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
         r_min_list = r_min.tolist()
 
         cell = z_bin * n_th + th_bin
-        cell_order = np.argsort(cell, kind="stable")
+        cell_order = np.argsort(cell)
         counts = np.bincount(cell, minlength=nz * n_th)
         offsets = np.empty(nz * n_th + 1, dtype=np.intp)
         offsets[0] = 0
@@ -600,90 +500,708 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
         offsets_list = offsets.tolist()
 
         grid_idx = out_order[cell_order]
-        z_grid = z_raw[cell_order]
-        r_grid = r_raw[cell_order]
-        th_grid = th_raw[cell_order]
-        disp_out = np.zeros(len(grid_idx))
+        disp_out = _run_scratches_on_csr(
+            scratches,
+            z_raw[cell_order],
+            r_raw[cell_order],
+            th_raw[cell_order],
+            offsets_list,
+            r_min_list,
+            z_min,
+            z_max,
+            nz,
+            inv_dz,
+            n_th,
+        )
+        moved_s = np.nonzero(disp_out > 0.0)[0]
+        if len(moved_s):
+            m_idx = grid_idx[moved_s]
+            co[m_idx] -= nor[m_idx] * disp_out[moved_s, None]
+        me.vertices.foreach_set("co", (co * MM).ravel())
+        me.update()
+        return
 
-        starts: list[int] = []
-        lengths: list[int] = []
-        s_indices: list[int] = []
-        s_params: list[tuple[float, ...]] = []
-        batch_total = 0
-        chunk_cap = 262_144
+    # Build one shared 2D (z_bin, th_bin) CSR spatial grid over all vertices.
+    z0 = co[:, 2]
+    z_min = float(z0.min())
+    z_max = float(z0.max())
+    ztop = z_max
+    z_span = z_max - z_min
+    if z_span > 0.0:
+        nz = max(1, min(128, int(math.ceil(z_span / 0.5))))
+        inv_dz = nz / z_span
+        dz_cell = z_span / nz
+        z_bin = ((z0 - z_min) * inv_dz).astype(np.int32)
+        np.clip(z_bin, 0, nz - 1, out=z_bin)
+    else:
+        nz = 1
+        inv_dz = 0.0
+        dz_cell = 0.0
+        z_bin = np.zeros(n, dtype=np.int32)
 
-        def _flush() -> None:
-            nonlocal batch_total
-            if not starts:
-                return
-            st = np.asarray(starts, dtype=np.intp)
-            ln = np.asarray(lengths, dtype=np.intp)
-            si = np.asarray(s_indices, dtype=np.intp)
-            vidx = np.arange(batch_total, dtype=np.intp)
-            cum = np.cumsum(ln)
-            vidx += np.repeat(st - (cum - ln), ln)
-            sidx = np.repeat(si, ln)
+    th_pos = th % two_pi
+    th_bin = (th_pos * inv_dth).astype(np.int32)
+    th_bin[th_bin >= n_th] = 0
 
-            params = np.asarray(s_params, dtype=np.float64)
-            dz = z_grid[vidx] - params[sidx, 0]
-            dt = ((th_grid[vidx] - params[sidx, 1] + pi) % two_pi - pi) * r_grid[vidx]
-            mask = (np.abs(dz) < params[sidx, 2]) & (np.abs(dt) < params[sidx, 3])
-            if mask.any():
-                v_m = vidx[mask]
-                s_m = sidx[mask]
-                dz_m = dz[mask]
-                dt_m = dt[mask]
-                ca_m = params[s_m, 4]
-                sa_m = params[s_m, 5]
-                hl_m = params[s_m, 6]
-                w_m = params[s_m, 7]
-                d_m = params[s_m, 8]
-                b_m = params[s_m, 9]
-                x = (dz_m * ca_m + dt_m * sa_m) / hl_m  # -1..1 along
-                one_m_x2 = 1.0 - x * x
-                across = (dt_m * ca_m - dz_m * sa_m) - b_m * one_m_x2
-                groove = (np.maximum(0.0, 1.0 - np.abs(across) / w_m) ** 1.5) * np.sqrt(np.maximum(0.0, one_m_x2))
-                pos = groove > 0.0
-                if pos.any():
-                    np.maximum.at(disp_out, v_m[pos], d_m[pos] * groove[pos])
+    n_cells = nz * n_th
+    cell = z_bin * n_th + th_bin
+    order = np.argsort(cell)
+    counts = np.bincount(cell, minlength=n_cells)
+    offsets = np.empty(n_cells + 1, dtype=np.intp)
+    offsets[0] = 0
+    np.cumsum(counts, out=offsets[1:])
+    offsets_list = offsets.tolist()
 
-            starts.clear()
-            lengths.clear()
-            s_indices.clear()
-            s_params.clear()
-            batch_total = 0
+    # Contiguous 1D SoA buffers in grid order; keep ``co`` unmodified until final scatter.
+    co_x = co[order, 0]
+    co_y = co[order, 1]
+    co_z = co[order, 2]
+    nor_x = nor[order, 0]
+    nor_y = nor[order, 1]
+    nor_z = nor[order, 2]
 
-        for s in scratches:
-            length = s.length
-            width = s.width
-            depth = s.depth
-            if length <= 0.0 or width <= 0.0 or depth <= 0.0:
+    # Derive outward-vertex CSR sub-index directly from grid order without a second sort.
+    out_mask = outward[order]
+    out_grid_pos = np.nonzero(out_mask)[0]
+    n_out = len(out_grid_pos)
+    if n_out:
+        out_orig_idx = order[out_grid_pos]
+        out_r = r[out_orig_idx]
+        out_rclip = np.maximum(out_r, 0.5)
+        out_th = th[out_orig_idx]
+        out_counts = np.bincount(cell[out_orig_idx], minlength=n_cells)
+        out_offsets = np.empty(n_cells + 1, dtype=np.intp)
+        out_offsets[0] = 0
+        np.cumsum(out_counts, out=out_offsets[1:])
+        out_offsets_list = out_offsets.tolist()
+
+        row_r_min = [math.inf] * nz
+        row_r_max = [-math.inf] * nz
+        row_rclip_min = [0.5] * nz
+        for iz in range(nz):
+            a = out_offsets_list[iz * n_th]
+            b = out_offsets_list[(iz + 1) * n_th]
+            if a < b:
+                seg_r = out_r[a:b]
+                rmin_v = float(seg_r.min())
+                row_r_min[iz] = rmin_v
+                row_r_max[iz] = float(seg_r.max())
+                row_rclip_min[iz] = rmin_v if rmin_v > 0.5 else 0.5
+        r_max = max(row_r_max)
+        v0_gpos = -1
+    else:
+        out_orig_idx = np.empty(0, dtype=np.intp)
+        out_r = out_rclip = out_th = np.empty(0, dtype=np.float64)
+        out_offsets_list = [0] * (n_cells + 1)
+        row_r_min = [math.inf] * nz
+        row_r_max = [-math.inf] * nz
+        row_rclip_min = [0.5] * nz
+        r_max = 0.0
+        v0_gpos = int(np.nonzero(order == 0)[0][0])
+
+    # Partition flats into order-preserving DAG waves with disjoint (z, theta) boxes.
+    # For any pair of overlapping flats (i < j), wave(i) < wave(j) strictly.
+    waves: list[tuple[bool, list]] = []
+    wave_boxes: list[list[tuple[float, float, float, float]]] = []
+
+    for f in flats:
+        if f.z >= ztop - 0.05 or not n_out:
+            waves.append((f.z >= ztop - 0.05, [f]))
+            wave_boxes.append([])
+            continue
+        r_bound = 1.25 * f.radius
+        z_pad = r_bound + 0.15
+        fz_lo = f.z - z_pad
+        fz_hi = f.z + z_pad
+        if nz == 1:
+            iz0 = 0
+        else:
+            iz0 = int(math.floor((f.z - z_min) * inv_dz))
+            if iz0 < 0:
+                iz0 = 0
+            elif iz0 >= nz:
+                iz0 = nz - 1
+        r_est = row_r_max[iz0]
+        xy_pad = r_bound + 0.15
+        if r_est <= xy_pad or not math.isfinite(r_est):
+            f_dth = pi
+        else:
+            f_dth = math.asin(xy_pad / r_est) + 0.05
+            if f_dth > pi:
+                f_dth = pi
+        f_th = ((f.theta + pi) % two_pi) - pi
+
+        min_w = 0
+        for wi in range(len(waves) - 1, -1, -1):
+            if waves[wi][0] or not wave_boxes[wi]:
+                min_w = wi + 1
+                break
+            hit = False
+            for bz_lo, bz_hi, b_th, b_dth in wave_boxes[wi]:
+                if fz_lo <= bz_hi and bz_lo <= fz_hi:
+                    if f_dth + b_dth >= pi:
+                        hit = True
+                        break
+                    dt = abs(((f_th - b_th + pi) % two_pi) - pi)
+                    if dt <= f_dth + b_dth:
+                        hit = True
+                        break
+            if hit:
+                min_w = wi + 1
+                break
+        if min_w == len(waves):
+            waves.append((False, [f]))
+            wave_boxes.append([(fz_lo, fz_hi, f_th, f_dth)])
+        else:
+            waves[min_w][1].append(f)
+            wave_boxes[min_w].append((fz_lo, fz_hi, f_th, f_dth))
+
+    track_moved = bool(scratches) and bool(n_out)
+    moved = np.zeros(n, dtype=bool) if track_moved else None
+    wave_owner = np.empty(n, dtype=np.int32)
+    z_slack = 0.0
+    xy_slack = 0.0
+    xy_slack_sq = 0.0
+
+    def _widen_body_anchor(f, best_score: float, best_orig: int, best_gpos: int) -> int:
+        ft_pos = f.theta % two_pi
+        if ft_pos >= two_pi:
+            ft_pos = 0.0
+        for iz in range(nz):
+            row_start = iz * n_th
+            row_end = row_start + n_th
+            a_all = out_offsets_list[row_start]
+            b_all = out_offsets_list[row_end]
+            if a_all == b_all:
                 continue
-            half_len = length / 2
-            bend = s.bend
-            cross_lim = width + abs(bend)
-            ca, sa = math.cos(s.angle), math.sin(s.angle)
-            z_reach = half_len * abs(ca) + cross_lim * abs(sa) + 1e-9
-            dt_reach = half_len * abs(sa) + cross_lim * abs(ca) + 1e-9
-            sz = s.z
-            if sz + z_reach < z_min or sz - z_reach > z_max:
+            r_z_lo = z_min + iz * dz_cell
+            r_z_hi = z_max if iz == nz - 1 else z_min + (iz + 1) * dz_cell
+            if f.z < r_z_lo:
+                dz_row = r_z_lo - f.z - z_slack
+                if dz_row < 0.0:
+                    dz_row = 0.0
+            elif f.z > r_z_hi:
+                dz_row = f.z - r_z_hi - z_slack
+                if dz_row < 0.0:
+                    dz_row = 0.0
+            else:
+                dz_row = 0.0
+            row_ub = row_r_max[iz] - 5.0 * dz_row
+            if best_gpos >= 0 and row_ub < best_score - 1e-9:
                 continue
+            if best_gpos >= 0:
+                req_arc = max(0.0, (row_ub - best_score) / 5.0) + 1e-6
+                req_dth = req_arc / row_rclip_min[iz] + 1e-9
+            else:
+                req_dth = pi
+            if req_dth >= pi:
+                spans = ((a_all, b_all),)
+            else:
+                b0 = int(math.floor((ft_pos - req_dth) * inv_dth))
+                b1 = int(math.floor((ft_pos + req_dth) * inv_dth))
+                if b1 - b0 + 1 >= n_th:
+                    spans = ((a_all, b_all),)
+                else:
+                    it0 = b0 % n_th
+                    it1 = b1 % n_th
+                    if it0 <= it1:
+                        spans = ((out_offsets_list[row_start + it0], out_offsets_list[row_start + it1 + 1]),)
+                    else:
+                        spans = (
+                            (out_offsets_list[row_start + it0], b_all),
+                            (a_all, out_offsets_list[row_start + it1 + 1]),
+                        )
+            for a, b in spans:
+                if a >= b:
+                    continue
+                gpos = out_grid_pos[a:b]
+                arc = np.abs((out_th[a:b] - f.theta + pi) % two_pi - pi) * out_rclip[a:b]
+                scores = out_r[a:b] - 5.0 * (np.abs(co_z[gpos] - f.z) + arc)
+                s_best = float(scores.max())
+                if best_gpos < 0 or s_best > best_score:
+                    best_score = s_best
+                    ties = np.nonzero(scores == s_best)[0]
+                    t_orig = out_orig_idx[a + ties]
+                    k = int(np.argmin(t_orig))
+                    best_orig = int(t_orig[k])
+                    best_gpos = int(gpos[ties[k]])
+                elif s_best == best_score:
+                    ties = np.nonzero(scores == s_best)[0]
+                    t_orig = out_orig_idx[a + ties]
+                    k = int(np.argmin(t_orig))
+                    cand_orig = int(t_orig[k])
+                    if cand_orig < best_orig:
+                        best_orig = cand_orig
+                        best_gpos = int(gpos[ties[k]])
+        return best_gpos
+
+    def _compute_frame(gi: int, f):
+        cx = float(co_x[gi])
+        cy = float(co_y[gi])
+        cz = float(co_z[gi])
+        nx = float(nor_x[gi])
+        ny = float(nor_y[gi])
+        nz_n = float(nor_z[gi])
+        n_len = math.sqrt(nx * nx + ny * ny + nz_n * nz_n)
+        inv_n = 1.0 / (n_len if n_len > 1e-9 else 1e-9)
+        n0x, n0y, n0z = nx * inv_n, ny * inv_n, nz_n * inv_n
+        sx, sy = math.cos(f.tilt_dir), math.sin(f.tilt_dir)
+        if abs(n0x * sx + n0y * sy) < 0.9:
+            tx, ty, tz = -n0z * sy, n0z * sx, n0x * sy - n0y * sx
+        else:
+            tx, ty, tz = n0y, -n0x, 0.0
+        t_len = math.sqrt(tx * tx + ty * ty + tz * tz)
+        inv_t = 1.0 / (t_len if t_len > 1e-9 else 1e-9)
+        tx, ty, tz = tx * inv_t, ty * inv_t, tz * inv_t
+        ct, st_t = math.cos(f.tilt), math.sin(f.tilt)
+        nrmx = ct * n0x + st_t * tx
+        nrmy = ct * n0y + st_t * ty
+        nrmz = ct * n0z + st_t * tz
+        e1x, e1y, e1z = -nrmz * nrmx, -nrmz * nrmy, 1.0 - nrmz * nrmz
+        e1_len = math.sqrt(e1x * e1x + e1y * e1y + e1z * e1z)
+        if e1_len < 0.1:
+            e1x, e1y, e1z = 0.0, nrmz, -nrmy
+            e1_len = math.sqrt(e1y * e1y + e1z * e1z)
+        inv_e1 = 1.0 / e1_len
+        e1x, e1y, e1z = e1x * inv_e1, e1y * inv_e1, e1z * inv_e1
+        e2x = nrmy * e1z - nrmz * e1y
+        e2y = nrmz * e1x - nrmx * e1z
+        e2z = nrmx * e1y - nrmy * e1x
+        return cx, cy, cz, nrmx, nrmy, nrmz, e1x, e1y, e1z, e2x, e2y, e2z
+
+    def _check_widen_needed(f, iz0: int, it0: int, ft_pos: float, bs: float, bg: int) -> bool:
+        if bg < 0:
+            return True
+        # Fast O(1) Z-row bound using global r_max; refine per-row only if global bound fails.
+        dz_below = max(0.0, f.z - (z_min + (iz0 - 1) * dz_cell) - z_slack) if iz0 >= 2 else math.inf
+        dz_above = max(0.0, (z_min + (iz0 + 2) * dz_cell) - f.z - z_slack) if iz0 <= nz - 3 else math.inf
+        dz_out = dz_below if dz_below < dz_above else dz_above
+        if dz_out < math.inf and r_max - 5.0 * dz_out >= bs - 1e-9:
+            for iz in range(nz):
+                if iz0 - 1 <= iz <= iz0 + 1:
+                    continue
+                rmax_row = row_r_max[iz]
+                if rmax_row == -math.inf:
+                    continue
+                r_z_lo = z_min + iz * dz_cell
+                r_z_hi = z_max if iz == nz - 1 else z_min + (iz + 1) * dz_cell
+                if f.z < r_z_lo:
+                    dz_row = max(0.0, r_z_lo - f.z - z_slack)
+                elif f.z > r_z_hi:
+                    dz_row = max(0.0, f.z - r_z_hi - z_slack)
+                else:
+                    dz_row = 0.0
+                if rmax_row - 5.0 * dz_row >= bs - 1e-9:
+                    return True
+
+        dth_l = ft_pos - (it0 - 1) * dth_cell
+        dth_r = (it0 + 2) * dth_cell - ft_pos
+        dth_out = (dth_l if dth_l < dth_r else dth_r) - 1e-9
+        if dth_out < 0.0:
+            dth_out = 0.0
+        rz_a = iz0 - 1 if iz0 > 0 else 0
+        rz_b = iz0 + 1 if iz0 + 1 < nz else nz - 1
+        for iz in range(rz_a, rz_b + 1):
+            rmax_row = row_r_max[iz]
+            if rmax_row == -math.inf:
+                continue
+            r_z_lo = z_min + iz * dz_cell
+            r_z_hi = z_max if iz == nz - 1 else z_min + (iz + 1) * dz_cell
+            if f.z < r_z_lo:
+                dz_row = max(0.0, r_z_lo - f.z - z_slack)
+            elif f.z > r_z_hi:
+                dz_row = max(0.0, f.z - r_z_hi - z_slack)
+            else:
+                dz_row = 0.0
+            if rmax_row - 5.0 * (dz_row + dth_out * row_rclip_min[iz]) >= bs - 1e-9:
+                return True
+        return False
+
+    def _apply_single_flat(is_tip: bool, f) -> None:
+        nonlocal z_slack, xy_slack, xy_slack_sq
+        if is_tip:
+            z_thresh = ztop - 2.0 * z_slack - 1e-6
+            if nz == 1 or z_thresh <= z_min:
+                a = 0
+            else:
+                iz_lo = int(math.floor((z_thresh - z_min) * inv_dz))
+                if iz_lo < 0:
+                    iz_lo = 0
+                elif iz_lo >= nz:
+                    iz_lo = nz - 1
+                a = offsets_list[iz_lo * n_th]
+            zs = co_z[a:n]
+            best_z = float(zs.max())
+            ties = np.nonzero(zs == best_z)[0]
+            t_orig = order[a + ties]
+            gi = a + int(ties[int(np.argmin(t_orig))])
+        elif not n_out:
+            gi = v0_gpos
+        else:
             if nz == 1:
                 iz0 = 0
-                iz1 = 0
             else:
-                iz0 = int(math.floor((sz - z_reach - z_min) * inv_dz))
-                iz1 = int(math.floor((sz + z_reach - z_min) * inv_dz))
+                iz0 = int(math.floor((f.z - z_min) * inv_dz))
+                if iz0 < 0:
+                    iz0 = 0
+                elif iz0 >= nz:
+                    iz0 = nz - 1
+            ft_pos = f.theta % two_pi
+            it0 = int(ft_pos * inv_dth)
+            if it0 >= n_th:
+                it0 = 0
+                ft_pos = 0.0
+            rz_a = iz0 - 1 if iz0 > 0 else 0
+            rz_b = iz0 + 1 if iz0 + 1 < nz else nz - 1
+            bs = -math.inf
+            bo = n
+            bg = -1
+            for iz in range(rz_a, rz_b + 1):
+                row_start = iz * n_th
+                if it0 == 0:
+                    spans = (
+                        (out_offsets_list[row_start + n_th - 1], out_offsets_list[row_start + n_th]),
+                        (out_offsets_list[row_start], out_offsets_list[row_start + 2]),
+                    )
+                elif it0 == n_th - 1:
+                    spans = (
+                        (out_offsets_list[row_start + n_th - 2], out_offsets_list[row_start + n_th]),
+                        (out_offsets_list[row_start], out_offsets_list[row_start + 1]),
+                    )
+                else:
+                    spans = ((out_offsets_list[row_start + it0 - 1], out_offsets_list[row_start + it0 + 2]),)
+                for a, b in spans:
+                    if a >= b:
+                        continue
+                    gpos = out_grid_pos[a:b]
+                    arc = np.abs((out_th[a:b] - f.theta + pi) % two_pi - pi) * out_rclip[a:b]
+                    scores = out_r[a:b] - 5.0 * (np.abs(co_z[gpos] - f.z) + arc)
+                    s_best = float(scores.max())
+                    if bg < 0 or s_best > bs:
+                        bs = s_best
+                        ties = np.nonzero(scores == s_best)[0]
+                        t_orig = out_orig_idx[a + ties]
+                        k = int(np.argmin(t_orig))
+                        bo = int(t_orig[k])
+                        bg = int(gpos[ties[k]])
+                    elif s_best == bs:
+                        ties = np.nonzero(scores == s_best)[0]
+                        t_orig = out_orig_idx[a + ties]
+                        k = int(np.argmin(t_orig))
+                        cand_orig = int(t_orig[k])
+                        if cand_orig < bo:
+                            bo = cand_orig
+                            bg = int(gpos[ties[k]])
+            if _check_widen_needed(f, iz0, it0, ft_pos, bs, bg):
+                gi = _widen_body_anchor(f, bs, bo, bg)
+            else:
+                gi = bg
+
+        cx, cy, cz, nrmx, nrmy, nrmz, e1x, e1y, e1z, e2x, e2y, e2z = _compute_frame(gi, f)
+        r_bound = 1.25 * f.radius
+        half_z = r_bound + z_slack + 1e-6
+        z_lo = cz - half_z
+        z_hi = cz + half_z
+        if nz == 1:
+            iz0 = iz1 = 0
+        else:
+            iz0 = int(math.floor((z_lo - z_min) * inv_dz))
+            iz1 = int(math.floor((z_hi - z_min) * inv_dz))
+            if iz0 < 0:
+                iz0 = 0
+            if iz1 >= nz:
+                iz1 = nz - 1
+            if iz0 > iz1:
+                return
+
+        r_c = math.hypot(cx, cy)
+        r_xy = r_bound + xy_slack + 1e-6
+        full_ring = True
+        it0 = it1 = 0
+        if r_c > r_xy:
+            th_c = math.atan2(cy, cx) % two_pi
+            dth = math.asin(r_xy / r_c) + 1e-9
+            if dth < pi:
+                b0 = int(math.floor((th_c - dth) * inv_dth))
+                b1 = int(math.floor((th_c + dth) * inv_dth))
+                if b1 - b0 + 1 < n_th:
+                    full_ring = False
+                    it0 = b0 % n_th
+                    it1 = b1 % n_th
+
+        b_starts: list[int] = []
+        b_lengths: list[int] = []
+        b_total = 0
+        for iz in range(iz0, iz1 + 1):
+            row_start = iz * n_th
+            row_end = row_start + n_th
+            a_all = offsets_list[row_start]
+            b_all = offsets_list[row_end]
+            if a_all == b_all:
+                continue
+            if full_ring:
+                a0, b0_off, a1, b1_off = a_all, b_all, 0, 0
+            elif it0 <= it1:
+                a0 = offsets_list[row_start + it0]
+                b0_off = offsets_list[row_start + it1 + 1]
+                a1 = b1_off = 0
+            else:
+                a0 = offsets_list[row_start + it0]
+                b0_off = b_all
+                a1 = a_all
+                b1_off = offsets_list[row_start + it1 + 1]
+            if b0_off > a0:
+                b_starts.append(a0)
+                ln0 = b0_off - a0
+                b_lengths.append(ln0)
+                b_total += ln0
+            if b1_off > a1:
+                b_starts.append(a1)
+                ln1 = b1_off - a1
+                b_lengths.append(ln1)
+                b_total += ln1
+
+        if b_total == 0:
+            return
+        if len(b_starts) == 1:
+            vidx = np.arange(b_starts[0], b_starts[0] + b_lengths[0], dtype=np.intp)
+        else:
+            st = np.asarray(b_starts, dtype=np.intp)
+            ln = np.asarray(b_lengths, dtype=np.intp)
+            vidx = np.arange(b_total, dtype=np.intp)
+            cum = np.cumsum(ln)
+            vidx += np.repeat(st - (cum - ln), ln)
+
+        dx = co_x[vidx] - cx
+        dy = co_y[vidx] - cy
+        dz = co_z[vidx] - cz
+        mask = (dx * dx + dy * dy + dz * dz < r_bound * r_bound) & (
+            nor_x[vidx] * nrmx + nor_y[vidx] * nrmy + nor_z[vidx] * nrmz > 0.6
+        )
+        if not mask.any():
+            return
+        vm = vidx[mask]
+        dx_m = dx[mask]
+        dy_m = dy[mask]
+        dz_m = dz[mask]
+        along = dx_m * nrmx + dy_m * nrmy + dz_m * nrmz
+        x = dx_m * e1x + dy_m * e1y + dz_m * e1z
+        y = dx_m * e2x + dy_m * e2y + dz_m * e2z
+        co_, so_ = math.cos(f.orient), math.sin(f.orient)
+        xr = x * co_ + y * so_
+        yr = (y * co_ - x * so_) * f.aspect
+        psi = np.arctan2(yr, xr)
+        outline = 1.0 + sum(ha * np.cos(hk * psi + hph) for hk, ha, hph in f.wobble)
+        s = np.hypot(xr, yr) / f.radius / np.maximum(outline, 0.4)
+        inside = s < 1.0
+        if not inside.any():
+            return
+        vm_in = vm[inside]
+        along_in = along[inside]
+        s_in = s[inside]
+        cap_f = min(f.max_depth, FLAT_DEPTH * f.radius) / max(f.strength, 1e-3)
+        h_in = np.maximum(along_in - max(float(along_in.min()), -cap_f), 0.0)
+        dish = f.cup * float(h_in.max()) * (1.0 - s_in * s_in)
+        u = np.minimum((1.0 - s_in) / 0.35, 1.0)
+        disp = f.strength * (h_in + dish) * u * u * (3.0 - 2.0 * u)
+
+        co_x[vm_in] -= disp * nrmx
+        co_y[vm_in] -= disp * nrmy
+        co_z[vm_in] -= disp * nrmz
+
+        orig_in = order[vm_in]
+        ddx = co_x[vm_in] - co[orig_in, 0]
+        ddy = co_y[vm_in] - co[orig_in, 1]
+        ddz = co_z[vm_in] - co[orig_in, 2]
+        dxy_sq = float((ddx * ddx + ddy * ddy).max())
+        if dxy_sq > xy_slack_sq:
+            xy_slack_sq = dxy_sq
+            xy_slack = math.sqrt(dxy_sq)
+        dz_max = float(np.abs(ddz).max())
+        if dz_max > z_slack:
+            z_slack = dz_max
+        if track_moved:
+            moved[vm_in] = True
+
+    def _apply_wave(is_tip: bool, wave: list) -> None:
+        nonlocal z_slack, xy_slack, xy_slack_sq
+        w_len = len(wave)
+        if w_len == 1:
+            _apply_single_flat(is_tip, wave[0])
+            return
+
+        # Stage 1: Batched 3x3 cell anchor lookup across all body flats in the wave.
+        a_starts: list[int] = []
+        a_lengths: list[int] = []
+        a_fidx: list[int] = []
+        a_total = 0
+        f_iz0: list[int] = []
+        f_it0: list[int] = []
+        f_th_pos: list[float] = []
+        f_z_arr = np.empty(w_len, dtype=np.float64)
+        f_th_arr = np.empty(w_len, dtype=np.float64)
+
+        for j, f in enumerate(wave):
+            f_z_arr[j] = f.z
+            f_th_arr[j] = f.theta
+            if nz == 1:
+                iz0 = 0
+            else:
+                iz0 = int(math.floor((f.z - z_min) * inv_dz))
+                if iz0 < 0:
+                    iz0 = 0
+                elif iz0 >= nz:
+                    iz0 = nz - 1
+            ft_pos = f.theta % two_pi
+            it0 = int(ft_pos * inv_dth)
+            if it0 >= n_th:
+                it0 = 0
+                ft_pos = 0.0
+            f_iz0.append(iz0)
+            f_it0.append(it0)
+            f_th_pos.append(ft_pos)
+
+            rz_a = iz0 - 1 if iz0 > 0 else 0
+            rz_b = iz0 + 1 if iz0 + 1 < nz else nz - 1
+            for iz in range(rz_a, rz_b + 1):
+                row_start = iz * n_th
+                if it0 == 0:
+                    s0, e0 = out_offsets_list[row_start + n_th - 1], out_offsets_list[row_start + n_th]
+                    s1, e1 = out_offsets_list[row_start], out_offsets_list[row_start + 2]
+                elif it0 == n_th - 1:
+                    s0, e0 = out_offsets_list[row_start + n_th - 2], out_offsets_list[row_start + n_th]
+                    s1, e1 = out_offsets_list[row_start], out_offsets_list[row_start + 1]
+                else:
+                    s0, e0 = out_offsets_list[row_start + it0 - 1], out_offsets_list[row_start + it0 + 2]
+                    s1 = e1 = 0
+                if e0 > s0:
+                    a_starts.append(s0)
+                    ln0 = e0 - s0
+                    a_lengths.append(ln0)
+                    a_fidx.append(j)
+                    a_total += ln0
+                if e1 > s1:
+                    a_starts.append(s1)
+                    ln1 = e1 - s1
+                    a_lengths.append(ln1)
+                    a_fidx.append(j)
+                    a_total += ln1
+
+        best_scores = np.full(w_len, -math.inf, dtype=np.float64)
+        best_orig = np.full(w_len, n, dtype=np.intp)
+        best_gpos = np.full(w_len, -1, dtype=np.intp)
+
+        if a_total > 0:
+            st = np.asarray(a_starts, dtype=np.intp)
+            ln = np.asarray(a_lengths, dtype=np.intp)
+            fi = np.asarray(a_fidx, dtype=np.intp)
+            oidx = np.arange(a_total, dtype=np.intp)
+            cum = np.cumsum(ln)
+            oidx += np.repeat(st - (cum - ln), ln)
+            fidx_a = np.repeat(fi, ln)
+
+            gpos_a = out_grid_pos[oidx]
+            arc = np.abs((out_th[oidx] - f_th_arr[fidx_a] + pi) % two_pi - pi) * out_rclip[oidx]
+            scores = out_r[oidx] - 5.0 * (np.abs(co_z[gpos_a] - f_z_arr[fidx_a]) + arc)
+
+            np.maximum.at(best_scores, fidx_a, scores)
+            is_best = scores == best_scores[fidx_a]
+            b_f = fidx_a[is_best]
+            b_o = oidx[is_best]
+            b_orig = out_orig_idx[b_o]
+            np.minimum.at(best_orig, b_f, b_orig)
+            win = b_orig == best_orig[b_f]
+            best_gpos[b_f[win]] = out_grid_pos[b_o[win]]
+
+        # Exact upper-bound check; widen only flats that could be beaten outside 3x3.
+        anchor_gpos = best_gpos.tolist()
+        for j, f in enumerate(wave):
+            bs = float(best_scores[j])
+            bg = anchor_gpos[j]
+            if _check_widen_needed(f, f_iz0[j], f_it0[j], f_th_pos[j], bs, bg):
+                new_gi = _widen_body_anchor(f, bs, int(best_orig[j]), bg)
+                if new_gi != bg:
+                    # Anchor landed outside 3x3 neighborhood; fall back to sequential for safety.
+                    for f_single in wave:
+                        _apply_single_flat(False, f_single)
+                    return
+                anchor_gpos[j] = new_gi
+
+        # Stage 2: Build tangent frames and gather CSR spans across all flats in the wave.
+        p = np.empty((19, w_len), dtype=np.float64)
+        c_x, c_y, c_z = p[0], p[1], p[2]
+        nrm_x, nrm_y, nrm_z = p[3], p[4], p[5]
+        e1_x, e1_y, e1_z = p[6], p[7], p[8]
+        e2_x, e2_y, e2_z = p[9], p[10], p[11]
+        r_bound_sq, cos_o, sin_o, aspect, radius, strength, cup = (
+            p[12], p[13], p[14], p[15], p[16], p[17], p[18],
+        )
+        cap = np.empty(w_len, dtype=np.float64)
+
+        max_h = 0
+        for f in wave:
+            nh = len(f.wobble)
+            if nh > max_h:
+                max_h = nh
+        if max_h:
+            wk = np.zeros((w_len, max_h), dtype=np.float64)
+            wa = np.zeros((w_len, max_h), dtype=np.float64)
+            wph = np.zeros((w_len, max_h), dtype=np.float64)
+
+        b_starts: list[int] = []
+        b_lengths: list[int] = []
+        b_fidx: list[int] = []
+        b_total = 0
+
+        for j, f in enumerate(wave):
+            cx, cy, cz, nrmx, nrmy, nrmz, e1x, e1y, e1z, e2x, e2y, e2z = _compute_frame(anchor_gpos[j], f)
+            c_x[j], c_y[j], c_z[j] = cx, cy, cz
+            nrm_x[j], nrm_y[j], nrm_z[j] = nrmx, nrmy, nrmz
+            e1_x[j], e1_y[j], e1_z[j] = e1x, e1y, e1z
+            e2_x[j], e2_y[j], e2_z[j] = e2x, e2y, e2z
+            r_bound = 1.25 * f.radius
+            r_bound_sq[j] = r_bound * r_bound
+            cos_o[j] = math.cos(f.orient)
+            sin_o[j] = math.sin(f.orient)
+            aspect[j] = f.aspect
+            radius[j] = f.radius
+            strength[j] = f.strength
+            cup[j] = f.cup
+            cap[j] = min(f.max_depth, FLAT_DEPTH * f.radius) / max(f.strength, 1e-3)
+            for h_i, (hk, ha, hph) in enumerate(f.wobble):
+                wk[j, h_i] = hk
+                wa[j, h_i] = ha
+                wph[j, h_i] = hph
+
+            half_z = r_bound + z_slack + 1e-6
+            z_lo = cz - half_z
+            z_hi = cz + half_z
+            if nz == 1:
+                iz0 = iz1 = 0
+            else:
+                iz0 = int(math.floor((z_lo - z_min) * inv_dz))
+                iz1 = int(math.floor((z_hi - z_min) * inv_dz))
                 if iz0 < 0:
                     iz0 = 0
                 if iz1 >= nz:
                     iz1 = nz - 1
                 if iz0 > iz1:
                     continue
-            s_theta = s.theta
-            s_th = s_theta % two_pi
-            p_idx = len(s_params)
-            added = False
+
+            r_c = math.hypot(cx, cy)
+            r_xy = r_bound + xy_slack + 1e-6
+            full_ring = True
+            it0 = it1 = 0
+            if r_c > r_xy:
+                th_c = math.atan2(cy, cx) % two_pi
+                dth = math.asin(r_xy / r_c) + 1e-9
+                if dth < pi:
+                    b0 = int(math.floor((th_c - dth) * inv_dth))
+                    b1 = int(math.floor((th_c + dth) * inv_dth))
+                    if b1 - b0 + 1 < n_th:
+                        full_ring = False
+                        it0 = b0 % n_th
+                        it1 = b1 % n_th
 
             for iz in range(iz0, iz1 + 1):
                 row_start = iz * n_th
@@ -692,54 +1210,156 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
                 b_all = offsets_list[row_end]
                 if a_all == b_all:
                     continue
-                rm = r_min_list[iz]
-                if rm <= 0.0:
+                if full_ring:
                     a0, b0_off, a1, b1_off = a_all, b_all, 0, 0
+                elif it0 <= it1:
+                    a0 = offsets_list[row_start + it0]
+                    b0_off = offsets_list[row_start + it1 + 1]
+                    a1 = b1_off = 0
                 else:
-                    dth_reach = dt_reach / rm + 1e-12
-                    if dth_reach >= pi:
-                        a0, b0_off, a1, b1_off = a_all, b_all, 0, 0
-                    else:
-                        b0 = int(math.floor((s_th - dth_reach) * inv_dth))
-                        b1 = int(math.floor((s_th + dth_reach) * inv_dth))
-                        if b1 - b0 + 1 >= n_th:
-                            a0, b0_off, a1, b1_off = a_all, b_all, 0, 0
-                        else:
-                            it0 = b0 % n_th
-                            it1 = b1 % n_th
-                            if it0 <= it1:
-                                a0 = offsets_list[row_start + it0]
-                                b0_off = offsets_list[row_start + it1 + 1]
-                                a1 = b1_off = 0
-                            else:
-                                a0 = offsets_list[row_start + it0]
-                                b0_off = b_all
-                                a1 = a_all
-                                b1_off = offsets_list[row_start + it1 + 1]
+                    a0 = offsets_list[row_start + it0]
+                    b0_off = b_all
+                    a1 = a_all
+                    b1_off = offsets_list[row_start + it1 + 1]
                 if b0_off > a0:
-                    starts.append(a0)
+                    b_starts.append(a0)
                     ln0 = b0_off - a0
-                    lengths.append(ln0)
-                    s_indices.append(p_idx)
-                    batch_total += ln0
-                    added = True
+                    b_lengths.append(ln0)
+                    b_fidx.append(j)
+                    b_total += ln0
                 if b1_off > a1:
-                    starts.append(a1)
+                    b_starts.append(a1)
                     ln1 = b1_off - a1
-                    lengths.append(ln1)
-                    s_indices.append(p_idx)
-                    batch_total += ln1
-                    added = True
-            if added:
-                s_params.append((sz, s_theta, z_reach, dt_reach, ca, sa, half_len, width, depth, bend))
-                if batch_total >= chunk_cap:
-                    _flush()
-        _flush()
+                    b_lengths.append(ln1)
+                    b_fidx.append(j)
+                    b_total += ln1
 
+        if b_total == 0:
+            return
+
+        st = np.asarray(b_starts, dtype=np.intp)
+        ln = np.asarray(b_lengths, dtype=np.intp)
+        fi = np.asarray(b_fidx, dtype=np.intp)
+        vidx = np.arange(b_total, dtype=np.intp)
+        cum = np.cumsum(ln)
+        vidx += np.repeat(st - (cum - ln), ln)
+        fidx = np.repeat(fi, ln)
+
+        dx = co_x[vidx] - c_x[fidx]
+        dy = co_y[vidx] - c_y[fidx]
+        dz = co_z[vidx] - c_z[fidx]
+        dist_sq = dx * dx + dy * dy + dz * dz
+        ndot = nor_x[vidx] * nrm_x[fidx] + nor_y[vidx] * nrm_y[fidx] + nor_z[vidx] * nrm_z[fidx]
+        mask = (dist_sq < r_bound_sq[fidx]) & (ndot > 0.6)
+        if not mask.any():
+            return
+
+        vm = vidx[mask]
+        fm = fidx[mask]
+
+        # Detect any unexpected intra-wave vertex collision and fall back to sequential execution.
+        wave_owner[vm] = fm
+        if np.any(wave_owner[vm] != fm):
+            for f_single in wave:
+                _apply_single_flat(False, f_single)
+            return
+
+        dx_m = dx[mask]
+        dy_m = dy[mask]
+        dz_m = dz[mask]
+        along = dx_m * nrm_x[fm] + dy_m * nrm_y[fm] + dz_m * nrm_z[fm]
+        x = dx_m * e1_x[fm] + dy_m * e1_y[fm] + dz_m * e1_z[fm]
+        y = dx_m * e2_x[fm] + dy_m * e2_y[fm] + dz_m * e2_z[fm]
+        co_m = cos_o[fm]
+        so_m = sin_o[fm]
+        xr = x * co_m + y * so_m
+        yr = (y * co_m - x * so_m) * aspect[fm]
+        psi = np.arctan2(yr, xr)
+        if max_h == 0:
+            outline = 1.0
+        else:
+            w_sum = wa[fm, 0] * np.cos(wk[fm, 0] * psi + wph[fm, 0])
+            for h_i in range(1, max_h):
+                w_sum += wa[fm, h_i] * np.cos(wk[fm, h_i] * psi + wph[fm, h_i])
+            outline = 1.0 + w_sum
+        s = np.hypot(xr, yr) / radius[fm] / np.maximum(outline, 0.4)
+        inside = s < 1.0
+        if not inside.any():
+            return
+
+        vm_in = vm[inside]
+        fm_in = fm[inside]
+        along_in = along[inside]
+        s_in = s[inside]
+
+        along_min = np.full(w_len, math.inf, dtype=np.float64)
+        np.minimum.at(along_min, fm_in, along_in)
+        plane = np.maximum(along_min, -cap)
+        h_in = np.maximum(along_in - plane[fm_in], 0.0)
+        h_max = np.zeros(w_len, dtype=np.float64)
+        np.maximum.at(h_max, fm_in, h_in)
+        dish = cup[fm_in] * h_max[fm_in] * (1.0 - s_in * s_in)
+        u = np.minimum((1.0 - s_in) / 0.35, 1.0)
+        disp = strength[fm_in] * (h_in + dish) * u * u * (3.0 - 2.0 * u)
+
+        co_x[vm_in] -= disp * nrm_x[fm_in]
+        co_y[vm_in] -= disp * nrm_y[fm_in]
+        co_z[vm_in] -= disp * nrm_z[fm_in]
+
+        orig_in = order[vm_in]
+        ddx = co_x[vm_in] - co[orig_in, 0]
+        ddy = co_y[vm_in] - co[orig_in, 1]
+        ddz = co_z[vm_in] - co[orig_in, 2]
+        dxy_sq = float((ddx * ddx + ddy * ddy).max())
+        if dxy_sq > xy_slack_sq:
+            xy_slack_sq = dxy_sq
+            xy_slack = math.sqrt(dxy_sq)
+        dz_max = float(np.abs(ddz).max())
+        if dz_max > z_slack:
+            z_slack = dz_max
+        if track_moved:
+            moved[vm_in] = True
+
+    for is_tip, wave in waves:
+        _apply_wave(is_tip, wave)
+
+    if scratches and n_out:
+        if track_moved:
+            mo = np.nonzero(moved[out_grid_pos])[0]
+            if mo.size:
+                mg = out_grid_pos[mo]
+                new_r = np.hypot(co_x[mg], co_y[mg])
+                out_r[mo] = new_r
+                out_th[mo] = np.arctan2(co_y[mg], co_x[mg])
+                row_r_min_arr = np.asarray(row_r_min, dtype=np.float64)
+                np.minimum.at(row_r_min_arr, z_bin[out_orig_idx[mo]], new_r)
+                row_r_min = row_r_min_arr.tolist()
+        disp_out = _run_scratches_on_csr(
+            scratches,
+            co_z[out_grid_pos],
+            out_r,
+            out_th,
+            out_offsets_list,
+            row_r_min,
+            z_min,
+            z_max,
+            nz,
+            inv_dz,
+            n_th,
+            z_slack=z_slack,
+            xy_slack=xy_slack,
+        )
         moved_s = np.nonzero(disp_out > 0.0)[0]
         if len(moved_s):
-            m_idx = grid_idx[moved_s]
-            co[m_idx] -= nor[m_idx] * disp_out[moved_s, None]
+            mg = out_grid_pos[moved_s]
+            ds = disp_out[moved_s]
+            co_x[mg] -= nor_x[mg] * ds
+            co_y[mg] -= nor_y[mg] * ds
+            co_z[mg] -= nor_z[mg] * ds
+
+    co[order, 0] = co_x
+    co[order, 1] = co_y
+    co[order, 2] = co_z
     me.vertices.foreach_set("co", (co * MM).ravel())
     me.update()
 

@@ -99,18 +99,18 @@ class StubMesh:
 
     def __init__(self, name: str = "stub", co_m: np.ndarray | None = None, normals: np.ndarray | None = None):
         self.name = name
-        self.vertices = _StubCollection(width=3, dtype=np.float64)
-        self.vertex_normals = _StubCollection(width=3, dtype=np.float64)
-        self.loops = _StubCollection(width=1, dtype=np.uint32)
-        self.polygons = _StubCollection(width=1, dtype=np.uint32)
+        self.vertices = _StubCollection(width=3, dtype=np.float32)
+        self.vertex_normals = _StubCollection(width=3, dtype=np.float32)
+        self.loops = _StubCollection(width=1, dtype=np.int32)
+        self.polygons = _StubCollection(width=1, dtype=np.int32)
         self.materials: list = []
         self.update_calls: list[dict] = []
         self.shade_smooth_calls = 0
         self.sharp_angles: list[float] = []
         if co_m is not None:
-            self.vertices._data = np.asarray(co_m, dtype=np.float64).reshape(-1, 3).copy()
+            self.vertices._data = np.asarray(co_m, dtype=np.float32).reshape(-1, 3).copy()
         if normals is not None:
-            self.vertex_normals._data = np.asarray(normals, dtype=np.float64).reshape(-1, 3).copy()
+            self.vertex_normals._data = np.asarray(normals, dtype=np.float32).reshape(-1, 3).copy()
 
     def update(self, calc_edges: bool = False) -> None:
         self.update_calls.append({"calc_edges": calc_edges})
@@ -469,9 +469,9 @@ def test_deform_surface_equivalence_all_9_cartridges():
                 mesh_mod.scratch_lines(me_seq, cp.case_scratches)
                 mesh_mod.deform_surface(me_comb, cp.case_flats, cp.case_scratches)
 
-                seq_diff_mm = float(np.max(np.abs(me_comb.co_m - me_seq.co_m))) / MM
+                seq_diff_mm = float(np.max(np.abs(me_comb.co_m.astype(np.float64) - me_seq.co_m.astype(np.float64)))) / MM
                 max_seq_diff_mm = max(max_seq_diff_mm, seq_diff_mm)
-                assert seq_diff_mm <= 1e-11, f"{cart.key}.{kind}.0.case: seq diff {seq_diff_mm:.3e} mm"
+                assert seq_diff_mm <= 1e-5, f"{cart.key}.{kind}.0.case: seq diff {seq_diff_mm:.3e} mm"
 
                 # Also verify displacement difference against recomputed post-flat vertex normals
                 me_recomp = me_base.clone()
@@ -496,9 +496,9 @@ def test_deform_surface_equivalence_all_9_cartridges():
                 mesh_mod.scratch_lines(me_seq, cp.bullet_scratches)
                 mesh_mod.deform_surface(me_comb, cp.bullet_flats, cp.bullet_scratches)
 
-                seq_diff_mm = float(np.max(np.abs(me_comb.co_m - me_seq.co_m))) / MM
+                seq_diff_mm = float(np.max(np.abs(me_comb.co_m.astype(np.float64) - me_seq.co_m.astype(np.float64)))) / MM
                 max_seq_diff_mm = max(max_seq_diff_mm, seq_diff_mm)
-                assert seq_diff_mm <= 1e-11, f"{cart.key}.{kind}.0.bullet: seq diff {seq_diff_mm:.3e} mm"
+                assert seq_diff_mm <= 1e-5, f"{cart.key}.{kind}.0.bullet: seq diff {seq_diff_mm:.3e} mm"
 
                 me_recomp = me_base.clone()
                 mesh_mod.press_flats(me_recomp, cp.bullet_flats)

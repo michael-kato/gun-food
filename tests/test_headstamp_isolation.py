@@ -525,6 +525,144 @@ def test_scoped_scratch_scene_reuse_and_cleanup():
         scene.bpy = orig_scene_bpy
 
 
+def test_slice_and_cap_head_foreach_set_and_early_return_cleanup():
+    orig_bmesh = mesh.bmesh
+
+    class _VertsProxy:
+        def __init__(self, real_verts, counts):
+            self._real = real_verts
+            self._counts = counts
+
+        def new(self, *a, **kw):
+            self._counts["verts_new"] += 1
+            return self._real.new(*a, **kw)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+        def __getitem__(self, item):
+            return self._real[item]
+
+        def __iter__(self):
+            return iter(self._real)
+
+        def __len__(self):
+            return len(self._real)
+
+    class _FacesProxy:
+        def __init__(self, real_faces, counts):
+            self._real = real_faces
+            self._counts = counts
+
+        def new(self, *a, **kw):
+            self._counts["faces_new"] += 1
+            return self._real.new(*a, **kw)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+        def __getitem__(self, item):
+            return self._real[item]
+
+        def __iter__(self):
+            return iter(self._real)
+
+        def __len__(self):
+            return len(self._real)
+
+    class _BMeshProxy:
+        def __init__(self, real_bm, counts):
+            self._real = real_bm
+            self._counts = counts
+
+        @property
+        def verts(self):
+            return _VertsProxy(self._real.verts, self._counts)
+
+        @property
+        def faces(self):
+            return _FacesProxy(self._real.faces, self._counts)
+
+        def from_mesh(self, *a, **kw):
+            self._counts["from_mesh"] += 1
+            return self._real.from_mesh(*a, **kw)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    class _OpsProxy:
+        def __init__(self, real_ops, fail_bridge=False):
+            self._real = real_ops
+            self._fail_bridge = fail_bridge
+
+        def bridge_loops(self, bm, *a, **kw):
+            if self._fail_bridge:
+                raise RuntimeError("injected bridge_loops failure")
+            raw = bm._real if isinstance(bm, _BMeshProxy) else bm
+            return self._real.bridge_loops(raw, *a, **kw)
+
+        def recalc_face_normals(self, bm, *a, **kw):
+            raw = bm._real if isinstance(bm, _BMeshProxy) else bm
+            return self._real.recalc_face_normals(raw, *a, **kw)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    class _BmeshModuleProxy:
+        def __init__(self, real_mod, counts, fail_bridge=False):
+            self._real = real_mod
+            self._counts = counts
+            self.ops = _OpsProxy(real_mod.ops, fail_bridge=fail_bridge)
+
+        def new(self, *a, **kw):
+            return _BMeshProxy(self._real.new(*a, **kw), self._counts)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    for key, max_verts_new in (("9mm", 0), ("308", 0), ("22LR", 1)):
+        cart = specs.load_all(keys=[key])[0]
+        cp = variation.realize(cart, variation.copy_seed(1, key, "loaded", 0), "loaded")
+        c = cp.case
+        prof = scene.profiles.refine(scene.profiles.case_profile(c, cp.crimp), scene.REFINE, outside_only=True)
+        segs = scene._fine_segments(mesh.CASE_SEGMENTS, max(c.rim_dia, c.base_dia) / 2)
+        me = mesh.lathe(f"_sl_{key}", prof, segs)
+        meshes_before = len(bpy.data.meshes)
+        counts = {"from_mesh": 0, "verts_new": 0, "faces_new": 0}
+        mesh.bmesh = _BmeshModuleProxy(orig_bmesh, counts)
+        try:
+            res = mesh._slice_and_cap_head(me, 0.45, 0.25)
+            check(res is not None, f"_slice_and_cap_head {key} succeeded")
+            check(counts["from_mesh"] == 1, f"_slice_and_cap_head {key} loaded via bm.from_mesh (got {counts['from_mesh']})")
+            check(
+                counts["verts_new"] <= max_verts_new,
+                f"_slice_and_cap_head {key} verts.new <= {max_verts_new} (got {counts['verts_new']})",
+            )
+            if res is not None:
+                head_me, _ = res
+                bpy.data.meshes.remove(head_me)
+            check(len(bpy.data.meshes) == meshes_before, f"_slice_and_cap_head {key} zero orphan meshes on normal path")
+
+            # Early None return (boundary below tool_max_z_mm) must remove _head_sub.
+            early = mesh._slice_and_cap_head(me, 0.45, 10.0)
+            check(early is None, f"_slice_and_cap_head {key} early None return triggered")
+            check(len(bpy.data.meshes) == meshes_before, f"_slice_and_cap_head {key} zero orphan meshes on early None return")
+
+            # Exception inside capping must also remove _head_sub.
+            if key == "9mm":
+                mesh.bmesh = _BmeshModuleProxy(orig_bmesh, counts, fail_bridge=True)
+                raised = False
+                try:
+                    mesh._slice_and_cap_head(me, 0.45, 0.25)
+                except RuntimeError:
+                    raised = True
+                check(raised, "_slice_and_cap_head exception propagated cleanly")
+                check(len(bpy.data.meshes) == meshes_before, "_slice_and_cap_head zero orphan meshes on exception")
+        finally:
+            mesh.bmesh = orig_bmesh
+            bpy.data.meshes.remove(me)
+
+
 def main():
     test_case_mesh_isolation_and_polygon_reduction()
     test_upper_body_vertices_untouched()
@@ -533,6 +671,7 @@ def main():
     test_seam_matching_boundary_bins_and_collisions()
     test_vectorized_boundary_half_edges_equivalence()
     test_scoped_scratch_scene_reuse_and_cleanup()
+    test_slice_and_cap_head_foreach_set_and_early_return_cleanup()
     print(f"\n{len(FAILS)} failed" if FAILS else "\nall passed")
     sys.exit(1 if FAILS else 0)
 

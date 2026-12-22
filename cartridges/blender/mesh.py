@@ -1403,6 +1403,67 @@ SYMBOL_SHAPES = {
 }
 
 
+def _mesh_from_arrays(
+    name: str,
+    co: np.ndarray,
+    lv: np.ndarray,
+    ls: np.ndarray,
+    lt: np.ndarray,
+    mats: np.ndarray | None = None,
+) -> bpy.types.Mesh:
+    """Populate a new ``bpy.types.Mesh`` in bulk via ``foreach_set`` from contiguous NumPy arrays."""
+    me = bpy.data.meshes.new(name)
+    nv = len(co)
+    if nv == 0:
+        return me
+    co32 = np.ascontiguousarray(co, dtype=np.float32)
+    me.vertices.add(nv)
+    me.vertices.foreach_set("co", co32.ravel())
+    if lv.size and lt.size:
+        lv32 = np.ascontiguousarray(lv, dtype=np.int32)
+        ls32 = np.ascontiguousarray(ls, dtype=np.int32)
+        lt32 = np.ascontiguousarray(lt, dtype=np.int32)
+        me.loops.add(int(lv32.size))
+        me.loops.foreach_set("vertex_index", lv32)
+        me.polygons.add(int(lt32.size))
+        me.polygons.foreach_set("loop_start", ls32)
+        me.polygons.foreach_set("loop_total", lt32)
+        if mats is not None:
+            mats32 = np.ascontiguousarray(mats, dtype=np.int32)
+            me.polygons.foreach_set("material_index", mats32)
+    me.update(calc_edges=True)
+    return me
+
+
+def _precompute_extruded_loops(
+    n_verts: int,
+    faces: tuple[tuple[int, ...], ...],
+    boundary_edges: tuple[tuple[int, int], ...],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Precompute flat int32 extruded loop arrays for top (0..N-1), bottom (N..2N-1), and outward side quads."""
+    if not faces:
+        empty = np.empty(0, dtype=np.int32)
+        return empty, empty, empty
+    lv_list: list[int] = []
+    lt_list: list[int] = []
+    for f in faces:
+        lv_list.extend(f)
+        lt_list.append(len(f))
+    for f in faces:
+        lv_list.extend(n_verts + i for i in reversed(f))
+        lt_list.append(len(f))
+    for u, v in boundary_edges:
+        lv_list.extend((n_verts + u, n_verts + v, v, u))
+        lt_list.append(4)
+    lv = np.array(lv_list, dtype=np.int32)
+    lt = np.array(lt_list, dtype=np.int32)
+    ls = np.empty(lt.size, dtype=np.int32)
+    ls[0] = 0
+    if lt.size > 1:
+        np.cumsum(lt[:-1], out=ls[1:])
+    return lv, ls, lt
+
+
 @dataclass(frozen=True)
 class _Glyph2D:
     """Normalized 2D glyph outline at cap=1.0 in the z=0 plane (pure Python/NumPy, safe across reset_scene)."""
@@ -1412,9 +1473,13 @@ class _Glyph2D:
     boundary_edges: tuple[tuple[int, int], ...]  # directed boundary edges (u, v) with interior on the left
     area: float
     width: float
+    extruded_lv: np.ndarray  # flat int32 loop vertex indices for extruded [top(0..N-1), bot(N..2N-1)]
+    extruded_ls: np.ndarray  # int32 polygon loop_start
+    extruded_lt: np.ndarray  # int32 polygon loop_total
 
 
-_EMPTY_GLYPH_2D = _Glyph2D(np.empty((0, 2), dtype=np.float64), (), (), 0.0, 0.0)
+_EMPTY_I32 = np.empty(0, dtype=np.int32)
+_EMPTY_GLYPH_2D = _Glyph2D(np.empty((0, 2), dtype=np.float64), (), (), 0.0, 0.0, _EMPTY_I32, _EMPTY_I32, _EMPTY_I32)
 _DEFAULT_FONT = "default"
 _glyph_2d_cache: dict[tuple[str, str, float], _Glyph2D | None] = {}
 _glyph_resolved_cache: dict[tuple[str, str, float], _Glyph2D] = {}
@@ -1469,7 +1534,17 @@ def _extract_and_validate_2d(me: bpy.types.Mesh) -> _Glyph2D | None:
             if len(loop.edge.link_faces) == 1
         )
         width = float(verts_xy[:, 0].max() - verts_xy[:, 0].min()) if len(verts_xy) else 0.0
-        return _Glyph2D(verts_xy=verts_xy, faces=faces, boundary_edges=boundary_edges, area=area, width=width)
+        extruded_lv, extruded_ls, extruded_lt = _precompute_extruded_loops(len(verts_xy), faces, boundary_edges)
+        return _Glyph2D(
+            verts_xy=verts_xy,
+            faces=faces,
+            boundary_edges=boundary_edges,
+            area=area,
+            width=width,
+            extruded_lv=extruded_lv,
+            extruded_ls=extruded_ls,
+            extruded_lt=extruded_lt,
+        )
     finally:
         bm.free()
 
@@ -1534,90 +1609,124 @@ def _glyph_width(ch: str, font: str = _DEFAULT_FONT) -> float:
     return w
 
 
-def _append_glyph_bmesh(bm: bmesh.types.BMesh, glyph: _Glyph2D, cap: float, depth: float, xf: Matrix | None = None) -> None:
-    """Extrude a cached normalized 2D glyph to ``[-depth/2, +depth/2]`` (scaled by ``cap``) directly into ``bm``."""
-    if not glyph.faces or depth <= 0.0 or cap <= 0.0:
-        return
-    xy = glyph.verts_xy * cap
-    h = depth / 2.0
-    if xf is None:
-        z_col = np.full((len(xy), 1), h, dtype=np.float64)
-        top_pts = np.hstack((xy, z_col))
-        bot_pts = np.hstack((xy, -z_col))
-    else:
-        m = np.asarray(xf, dtype=np.float64)
-        base = xy @ m[:3, :2].T + m[:3, 3]
-        dz = m[:3, 2] * h
-        top_pts = base + dz
-        bot_pts = base - dz
-    vtop = [bm.verts.new(p) for p in top_pts.tolist()]
-    vbot = [bm.verts.new(p) for p in bot_pts.tolist()]
-    for f in glyph.faces:
-        bm.faces.new([vtop[i] for i in f])
-        bm.faces.new([vbot[i] for i in reversed(f)])
-    for u, v in glyph.boundary_edges:
-        bm.faces.new((vbot[u], vbot[v], vtop[v], vtop[u]))
+def _reverse_loops(lv: np.ndarray, ls: np.ndarray, lt: np.ndarray) -> np.ndarray:
+    """Reverse vertex order within every polygon in flat ``(lv, ls, lt)`` arrays."""
+    if not lv.size:
+        return lv
+    rep_end = np.repeat(2 * ls + lt - 1, lt)
+    return lv[rep_end - np.arange(lv.size, dtype=np.int32)]
 
 
 def _glyph(ch: str, cap: float, depth: float, offset: float = 0.0) -> bpy.types.Mesh:
     """Extruded text, centred on its advance box. ``offset`` grows (+) or thins (-) the strokes."""
     ratio = offset / cap if cap else 0.0
     glyph = _get_glyph_2d(ch, ratio)
-    bm = bmesh.new()
-    try:
-        _append_glyph_bmesh(bm, glyph, cap, depth)
-        bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
-        me = bpy.data.meshes.new("_glyph")
-        bm.to_mesh(me)
-        return me
-    finally:
-        bm.free()
+    if not glyph.extruded_lt.size or depth <= 0.0 or cap <= 0.0:
+        return bpy.data.meshes.new("_glyph")
+    xy = glyph.verts_xy * cap
+    h = depth / 2.0
+    n = len(xy)
+    co = np.empty((2 * n, 3), dtype=np.float64)
+    co[:n, :2] = xy
+    co[:n, 2] = h
+    co[n:, :2] = xy
+    co[n:, 2] = -h
+    return _mesh_from_arrays("_glyph", co, glyph.extruded_lv, glyph.extruded_ls, glyph.extruded_lt)
 
 
-def _circle(r, n):
-    return [(r * math.cos(2 * math.pi * k / n), r * math.sin(2 * math.pi * k / n)) for k in range(n)]
+def _extrude_polygon_2d(xy: np.ndarray, h: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Extrude a CCW 2D polygon ``xy`` to ``[-h, +h]`` with outward-pointing winding."""
+    n = len(xy)
+    co = np.empty((2 * n, 3), dtype=np.float64)
+    co[:n, :2] = xy
+    co[:n, 2] = h
+    co[n:, :2] = xy
+    co[n:, 2] = -h
+    k = np.arange(n, dtype=np.int32)
+    k2 = (k + 1) % n
+    side = np.empty((n, 4), dtype=np.int32)
+    side[:, 0] = n + k
+    side[:, 1] = n + k2
+    side[:, 2] = k2
+    side[:, 3] = k
+    lv = np.concatenate((k, (2 * n - 1) - k, side.ravel()))
+    lt = np.empty(2 + n, dtype=np.int32)
+    lt[0] = n
+    lt[1] = n
+    lt[2:] = 4
+    ls = np.empty(2 + n, dtype=np.int32)
+    ls[0] = 0
+    ls[1] = n
+    ls[2:] = 2 * n + np.arange(0, 4 * n, 4, dtype=np.int32)
+    return co, lv, ls, lt
+
+
+def _shape_arrays(shape, depth: float, offset: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """NumPy ``(co, lv, ls, lt)`` for a procedural shape extruded to +-depth/2 (None if thinned away)."""
+    if depth <= 0.0:
+        return None
+    kind, h = shape[0], depth / 2.0
+    if kind == "annulus":
+        ri, ro = shape[1] - offset, shape[2] + offset
+        if ri < 0.02 or ro - ri < 0.03:
+            return None
+        n = max(24, int(ro * 24))
+        angles = np.arange(n, dtype=np.float64) * (2.0 * math.pi / n)
+        cos_a = np.cos(angles)
+        sin_a = np.sin(angles)
+        co = np.empty((4 * n, 3), dtype=np.float64)
+        co[:n, 0] = ro * cos_a
+        co[:n, 1] = ro * sin_a
+        co[:n, 2] = h
+        co[n : 2 * n, 0] = ro * cos_a
+        co[n : 2 * n, 1] = ro * sin_a
+        co[n : 2 * n, 2] = -h
+        co[2 * n : 3 * n, 0] = ri * cos_a
+        co[2 * n : 3 * n, 1] = ri * sin_a
+        co[2 * n : 3 * n, 2] = h
+        co[3 * n :, 0] = ri * cos_a
+        co[3 * n :, 1] = ri * sin_a
+        co[3 * n :, 2] = -h
+        k = np.arange(n, dtype=np.int32)
+        k2 = (k + 1) % n
+        ot, ob, it, ib = k, n + k, 2 * n + k, 3 * n + k
+        ot2, ob2, it2, ib2 = k2, n + k2, 2 * n + k2, 3 * n + k2
+        quads = np.empty((4 * n, 4), dtype=np.int32)
+        quads[:n, 0], quads[:n, 1], quads[:n, 2], quads[:n, 3] = ot, ot2, it2, it
+        quads[n : 2 * n, 0], quads[n : 2 * n, 1], quads[n : 2 * n, 2], quads[n : 2 * n, 3] = ob2, ob, ib, ib2
+        quads[2 * n : 3 * n, 0], quads[2 * n : 3 * n, 1], quads[2 * n : 3 * n, 2], quads[2 * n : 3 * n, 3] = ob, ob2, ot2, ot
+        quads[3 * n :, 0], quads[3 * n :, 1], quads[3 * n :, 2], quads[3 * n :, 3] = it, it2, ib2, ib
+        lv = quads.ravel()
+        lt = np.full(4 * n, 4, dtype=np.int32)
+        ls = np.arange(0, 16 * n, 4, dtype=np.int32)
+        return co, lv, ls, lt
+    if kind == "disc":
+        r = shape[1] + offset
+        if r < 0.03:
+            return None
+        angles = np.arange(20, dtype=np.float64) * (2.0 * math.pi / 20)
+        xy = np.column_stack((r * np.cos(angles), r * np.sin(angles)))
+        return _extrude_polygon_2d(xy, h)
+    # plus
+    a, w = shape[1] + offset, shape[2] + offset
+    if w < 0.015 or a <= w:
+        return None
+    xy = np.array(
+        [(w, -w), (a, -w), (a, w), (w, w), (w, a), (-w, a), (-w, w), (-a, w), (-a, -w), (-w, -w), (-w, -a), (w, -a)],
+        dtype=np.float64,
+    )
+    return _extrude_polygon_2d(xy, h)
 
 
 def _shape_mesh(shape, cap: float, depth: float, offset: float) -> bpy.types.Mesh | None:
     """Mesh for one shape, extruded to +-depth/2 (None if the offset thins it away)."""
     if isinstance(shape, str):
         return _glyph(shape, cap, depth, offset)
-    kind, h = shape[0], depth / 2
-    verts, faces = [], []
-
-    def loop(pts, z):
-        start = len(verts)
-        verts.extend((x, y, z) for x, y in pts)
-        return list(range(start, start + len(pts)))
-
-    if kind == "annulus":
-        ri, ro = shape[1] - offset, shape[2] + offset
-        if ri < 0.02 or ro - ri < 0.03:
-            return None
-        n = max(24, int(ro * 24))
-        ot, ob, it, ib = loop(_circle(ro, n), h), loop(_circle(ro, n), -h), loop(_circle(ri, n), h), loop(_circle(ri, n), -h)
-        for k in range(n):
-            k2 = (k + 1) % n
-            faces += [(ot[k], ot[k2], it[k2], it[k]), (ob[k2], ob[k], ib[k], ib[k2]), (ob[k], ob[k2], ot[k2], ot[k]), (it[k], it[k2], ib[k2], ib[k])]
-    else:
-        if kind == "disc":
-            r = shape[1] + offset
-            if r < 0.03:
-                return None
-            pts = _circle(r, 20)
-        else:  # plus
-            a, w = shape[1] + offset, shape[2] + offset
-            if w < 0.015 or a <= w:
-                return None
-            pts = [(w, -w), (a, -w), (a, w), (w, w), (w, a), (-w, a), (-w, w), (-a, w), (-a, -w), (-w, -w), (-w, -a), (w, -a)]
-        top, bot = loop(pts, h), loop(pts, -h)
-        n = len(pts)
-        faces += [top, bot[::-1]]
-        faces += [(bot[k], bot[(k + 1) % n], top[(k + 1) % n], top[k]) for k in range(n)]
-    me = bpy.data.meshes.new("_shape")
-    me.from_pydata(verts, [], faces)
-    me.update()
-    return me
+    res = _shape_arrays(shape, depth, offset)
+    if res is None:
+        return None
+    co, lv, ls, lt = res
+    return _mesh_from_arrays("_shape", co, lv, ls, lt)
 
 
 EXTRA_DEPTH = 0.035  # mm, most a mark is struck deeper or shallower than the rest
@@ -1730,30 +1839,61 @@ def _layer(placed, cap, depth, offset, inside, name):
 
     The layer spans ``depth`` mm through the head face, ``inside`` of it on the case side.
     """
-    bm = bmesh.new()
-    offset_ratio = offset / cap if cap else 0.0
-    for shape, m, extra in placed:
-        d = depth + 2 * abs(extra)
-        if isinstance(shape, str):
-            glyph = _get_glyph_2d(shape, offset_ratio)
-            _append_glyph_bmesh(bm, glyph, cap, d, Matrix.Translation((0, 0, -extra)) @ m)
-            continue
-        me = _shape_mesh(shape, cap, d, offset)
-        if me is None:
-            continue
-        me.transform(Matrix.Translation((0, 0, -extra)) @ m)
-        bm.from_mesh(me)
-        bpy.data.meshes.remove(me)
     # Built reading correctly from +Z; the head faces -Z, so turn it over (a rotation, not a
     # mirror) and move it so it cuts into / rises from the head face. Then mm -> metres.
-    xf = Matrix.Scale(MM, 4) @ Matrix.Translation((0, 0, inside - depth / 2)) @ Matrix.Rotation(math.pi, 4, "Y")
-    bmesh.ops.transform(bm, matrix=xf, verts=bm.verts[:])
-    bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=1e-7)  # weld any coincident vertices
-    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
-    me = bpy.data.meshes.new(name)
-    bm.to_mesh(me)
-    bm.free()
-    return me
+    layer_xf = Matrix.Scale(MM, 4) @ Matrix.Translation((0, 0, inside - depth / 2)) @ Matrix.Rotation(math.pi, 4, "Y")
+    layer_m = np.asarray(layer_xf, dtype=np.float64)
+    offset_ratio = offset / cap if cap else 0.0
+
+    co_parts: list[np.ndarray] = []
+    lv_parts: list[np.ndarray] = []
+    lt_parts: list[np.ndarray] = []
+    vert_offset = 0
+
+    for shape, m, extra in placed:
+        d = depth + 2 * abs(extra)
+        if d <= 0.0:
+            continue
+        shape_m = np.array(m, dtype=np.float64, copy=True)
+        shape_m[2, 3] -= extra
+        t_m = layer_m @ shape_m
+        flip = float(np.linalg.det(t_m[:3, :3])) < 0.0
+        if isinstance(shape, str):
+            if cap <= 0.0:
+                continue
+            glyph = _get_glyph_2d(shape, offset_ratio)
+            if not glyph.extruded_lt.size:
+                continue
+            xy = glyph.verts_xy * cap
+            base = xy @ t_m[:3, :2].T + t_m[:3, 3]
+            dz = t_m[:3, 2] * (d / 2.0)
+            pts = np.vstack((base + dz, base - dz))
+            lv = _reverse_loops(glyph.extruded_lv, glyph.extruded_ls, glyph.extruded_lt) if flip else glyph.extruded_lv
+            lt = glyph.extruded_lt
+        else:
+            res = _shape_arrays(shape, d, offset)
+            if res is None:
+                continue
+            s_co, s_lv, s_ls, s_lt = res
+            pts = s_co @ t_m[:3, :3].T + t_m[:3, 3]
+            lv = _reverse_loops(s_lv, s_ls, s_lt) if flip else s_lv
+            lt = s_lt
+        co_parts.append(pts)
+        lv_parts.append(lv + np.int32(vert_offset) if vert_offset else lv)
+        lt_parts.append(lt)
+        vert_offset += len(pts)
+
+    if not co_parts:
+        return bpy.data.meshes.new(name)
+
+    all_co = co_parts[0] if len(co_parts) == 1 else np.vstack(co_parts)
+    all_lv = lv_parts[0] if len(lv_parts) == 1 else np.concatenate(lv_parts)
+    all_lt = lt_parts[0] if len(lt_parts) == 1 else np.concatenate(lt_parts)
+    all_ls = np.empty(all_lt.size, dtype=np.int32)
+    all_ls[0] = 0
+    if all_lt.size > 1:
+        np.cumsum(all_lt[:-1], out=all_ls[1:])
+    return _mesh_from_arrays(name, all_co, all_lv, all_ls, all_lt)
 
 
 def _free_angle(phi, taken, step=math.radians(12), tries=8):
@@ -2063,13 +2203,11 @@ def _slice_and_cap_head(me: bpy.types.Mesh, z_cut_mm: float, tool_max_z_mm: floa
     h_lv = h_remap[h_lv_orig]
     h_co = co[h_orig_verts]
 
+    head_me = _mesh_from_arrays("_head_sub", h_co, h_lv, h_ls, h_lt)
     bm = bmesh.new()
+    ok = False
     try:
-        bm_verts = [bm.verts.new(p) for p in h_co.tolist()]
-        for i in range(head_idx.size):
-            s = int(h_ls[i])
-            t = int(h_lt[i])
-            bm.faces.new([bm_verts[int(h_lv[s + j])] for j in range(t)])
+        bm.from_mesh(head_me)
         bm.edges.ensure_lookup_table()
 
         b_edges = []
@@ -2146,14 +2284,16 @@ def _slice_and_cap_head(me: bpy.types.Mesh, z_cut_mm: float, tool_max_z_mm: floa
             if bm.calc_volume(signed=True) <= 0.0:
                 return None
 
-        head_me = bpy.data.meshes.new("_head_sub")
         bm.to_mesh(head_me)
         # Two slots so material_index == 1 on cap faces survives MANIFOLD and EXACT booleans.
         mat0 = me.materials[0] if len(me.materials) else None
         head_me.materials.append(mat0)
         head_me.materials.append(mat0)
+        ok = True
     finally:
         bm.free()
+        if not ok:
+            bpy.data.meshes.remove(head_me)
 
     slice_info = {
         "b_co": b_co,

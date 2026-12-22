@@ -57,7 +57,7 @@ primer_attrs = mesh_mod.primer_attrs
 
 class _FakeVertices:
     def __init__(self, co_m: np.ndarray):
-        self._co = np.asarray(co_m, dtype=np.float64).reshape(-1, 3).copy()
+        self._co = np.asarray(co_m, dtype=np.float32).reshape(-1, 3).copy()
         self.get_calls = 0
 
     def __len__(self) -> int:
@@ -71,7 +71,7 @@ class _FakeVertices:
 
 class _FakeNormals:
     def __init__(self, nor: np.ndarray):
-        self._nor = np.asarray(nor, dtype=np.float64).reshape(-1, 3).copy()
+        self._nor = np.asarray(nor, dtype=np.float32).reshape(-1, 3).copy()
         self.get_calls = 0
 
     def foreach_get(self, attr: str, out: np.ndarray) -> None:
@@ -82,7 +82,7 @@ class _FakeNormals:
 
 class _FakeEdges:
     def __init__(self, ev: np.ndarray):
-        self._ev = np.asarray(ev, dtype=np.int64).reshape(-1, 2).copy()
+        self._ev = np.asarray(ev, dtype=np.int32).reshape(-1, 2).copy()
         self.get_calls = 0
 
     def __len__(self) -> int:
@@ -264,7 +264,11 @@ def test_synthetic_convex_concave_smooth_and_isolated():
 
     _edge_attr_baseline(me_ref)
     edge_attr(me_opt)
-    edge_attr(me_reuse, co=co, nor=nor)
+    edge_attr(
+        me_reuse,
+        co=me_reuse.vertices._co.astype(np.float64),
+        nor=me_reuse.vertex_normals._nor.astype(np.float64),
+    )
 
     ref = me_ref.attr_values("edge")
     np.testing.assert_array_equal(me_opt.attr_values("edge"), ref)
@@ -401,7 +405,9 @@ def benchmark_215552_edge_mesh(repeats: int = 5) -> dict[str, float]:
 
     # Warmup and parity check
     _edge_attr_baseline(me_ref)
-    edge_attr(me_opt, co=co, nor=nor)
+    co_reuse = me_opt.vertices._co.astype(np.float64)
+    nor_reuse = me_opt.vertex_normals._nor.astype(np.float64)
+    edge_attr(me_opt, co=co_reuse, nor=nor_reuse)
     np.testing.assert_array_equal(me_opt.attr_values("edge"), me_ref.attr_values("edge"))
 
     t_base = []
@@ -413,7 +419,7 @@ def benchmark_215552_edge_mesh(repeats: int = 5) -> dict[str, float]:
     t_opt = []
     for _ in range(repeats):
         t0 = time.perf_counter()
-        edge_attr(me_opt, co=co, nor=nor)
+        edge_attr(me_opt, co=co_reuse, nor=nor_reuse)
         t_opt.append(time.perf_counter() - t0)
 
     t_opt_standalone = []

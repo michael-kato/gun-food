@@ -93,11 +93,11 @@ def lathe(name: str, profile, segments: int, offset=None, relief: MicroRelief | 
     n = len(profile)
     r = np.fromiter((p[0] for p in profile), dtype=np.float64, count=n)
     z = np.fromiter((p[1] for p in profile), dtype=np.float64, count=n)
-    mat_arr = np.fromiter((p[2] for p in profile), dtype=np.uint32, count=n)
+    mat_arr = np.fromiter((p[2] for p in profile), dtype=np.int32, count=n)
 
     is_pole = r < 1e-6
-    ring_counts = np.where(is_pole, 1, segments).astype(np.uint32)
-    ring_starts = np.empty(n, dtype=np.uint32)
+    ring_counts = np.where(is_pole, 1, segments).astype(np.int32)
+    ring_starts = np.empty(n, dtype=np.int32)
     if n > 0:
         ring_starts[0] = 0
         if n > 1:
@@ -130,7 +130,7 @@ def lathe(name: str, profile, segments: int, offset=None, relief: MicroRelief | 
         if relief is not None and relief.amount > 0:
             rr = _apply_micro_relief_grid(rr, z_np, th, relief.amount, relief.seed, relief.edges, relief.waves)
         rr_m = rr * MM
-        v_idx = (ring_starts[non_pole_idx, None] + np.arange(segments, dtype=np.uint32)[None, :]).ravel()
+        v_idx = (ring_starts[non_pole_idx, None] + np.arange(segments, dtype=np.int32)[None, :]).ravel()
         verts[v_idx, 0] = (rr_m * cs[None, :]).ravel()
         verts[v_idx, 1] = (rr_m * sn[None, :]).ravel()
         verts[v_idx, 2] = np.repeat(z_np * MM, segments)
@@ -159,30 +159,30 @@ def lathe(name: str, profile, segments: int, offset=None, relief: MicroRelief | 
 
     num_polys = num_bands * segments
     if num_polys > 0:
-        band_poly_len = np.where((an_v == 1) | (bn_v == 1), 3, 4).astype(np.uint32)
+        band_poly_len = np.where((an_v == 1) | (bn_v == 1), 3, 4).astype(np.int32)
         loop_total = np.repeat(band_poly_len, segments)
         material_index = np.repeat(mat_v, segments)
-        loop_start = np.empty(num_polys, dtype=np.uint32)
+        loop_start = np.empty(num_polys, dtype=np.int32)
         loop_start[0] = 0
         if num_polys > 1:
             np.cumsum(loop_total[:-1], out=loop_start[1:])
         total_loops = int(loop_start[-1] + loop_total[-1])
 
         band_loop_counts = band_poly_len * segments
-        band_loop_starts = np.empty(num_bands, dtype=np.uint32)
+        band_loop_starts = np.empty(num_bands, dtype=np.int32)
         band_loop_starts[0] = 0
         if num_bands > 1:
             np.cumsum(band_loop_counts[:-1], out=band_loop_starts[1:])
 
-        k = np.arange(segments, dtype=np.uint32)
+        k = np.arange(segments, dtype=np.int32)
         k2 = (k + 1) % segments
-        vertex_index = np.empty(total_loops, dtype=np.uint32)
+        vertex_index = np.empty(total_loops, dtype=np.int32)
 
         q_idx = np.nonzero((an_v > 1) & (bn_v > 1))[0]
         if q_idx.size:
             qa = a0_v[q_idx, None]
             qb = b0_v[q_idx, None]
-            quads = np.empty((q_idx.size, segments, 4), dtype=np.uint32)
+            quads = np.empty((q_idx.size, segments, 4), dtype=np.int32)
             if not flip:
                 quads[:, :, 0] = qa + k
                 quads[:, :, 1] = qa + k2
@@ -193,14 +193,14 @@ def lathe(name: str, profile, segments: int, offset=None, relief: MicroRelief | 
                 quads[:, :, 1] = qb + k2
                 quads[:, :, 2] = qa + k2
                 quads[:, :, 3] = qa + k
-            q_loop_idx = (band_loop_starts[q_idx, None] + np.arange(segments * 4, dtype=np.uint32)[None, :]).ravel()
+            q_loop_idx = (band_loop_starts[q_idx, None] + np.arange(segments * 4, dtype=np.int32)[None, :]).ravel()
             vertex_index[q_loop_idx] = quads.ravel()
 
         ta_idx = np.nonzero(an_v == 1)[0]
         if ta_idx.size:
             ta_a = a0_v[ta_idx, None]
             ta_b = b0_v[ta_idx, None]
-            tris = np.empty((ta_idx.size, segments, 3), dtype=np.uint32)
+            tris = np.empty((ta_idx.size, segments, 3), dtype=np.int32)
             if not flip:
                 tris[:, :, 0] = ta_a
                 tris[:, :, 1] = ta_b + k2
@@ -209,14 +209,14 @@ def lathe(name: str, profile, segments: int, offset=None, relief: MicroRelief | 
                 tris[:, :, 0] = ta_b + k
                 tris[:, :, 1] = ta_b + k2
                 tris[:, :, 2] = ta_a
-            ta_loop_idx = (band_loop_starts[ta_idx, None] + np.arange(segments * 3, dtype=np.uint32)[None, :]).ravel()
+            ta_loop_idx = (band_loop_starts[ta_idx, None] + np.arange(segments * 3, dtype=np.int32)[None, :]).ravel()
             vertex_index[ta_loop_idx] = tris.ravel()
 
         tb_idx = np.nonzero(bn_v == 1)[0]
         if tb_idx.size:
             tb_a = a0_v[tb_idx, None]
             tb_b = b0_v[tb_idx, None]
-            tris = np.empty((tb_idx.size, segments, 3), dtype=np.uint32)
+            tris = np.empty((tb_idx.size, segments, 3), dtype=np.int32)
             if not flip:
                 tris[:, :, 0] = tb_a + k
                 tris[:, :, 1] = tb_a + k2
@@ -225,7 +225,7 @@ def lathe(name: str, profile, segments: int, offset=None, relief: MicroRelief | 
                 tris[:, :, 0] = tb_b
                 tris[:, :, 1] = tb_a + k2
                 tris[:, :, 2] = tb_a + k
-            tb_loop_idx = (band_loop_starts[tb_idx, None] + np.arange(segments * 3, dtype=np.uint32)[None, :]).ravel()
+            tb_loop_idx = (band_loop_starts[tb_idx, None] + np.arange(segments * 3, dtype=np.int32)[None, :]).ravel()
             vertex_index[tb_loop_idx] = tris.ravel()
 
     me = bpy.data.meshes.new(name)
@@ -257,9 +257,9 @@ def micro_relief(me: bpy.types.Mesh, amount: float, seed: int, edges=(), waves: 
     if amount <= 0:
         return
     n = len(me.vertices)
-    co = np.empty(n * 3)
-    me.vertices.foreach_get("co", co)
-    co = co.reshape(-1, 3) / MM
+    co_buf = np.empty(n * 3, dtype=np.float32)
+    me.vertices.foreach_get("co", co_buf)
+    co = co_buf.astype(np.float64).reshape(-1, 3) / MM
     r = np.hypot(co[:, 0], co[:, 1])
     th = np.arctan2(co[:, 1], co[:, 0])
     z = co[:, 2]
@@ -274,7 +274,7 @@ def micro_relief(me: bpy.types.Mesh, amount: float, seed: int, edges=(), waves: 
     scale = np.where(r > 1e-6, (r + off) / np.maximum(r, 1e-6), 1.0)
     co[:, 0] *= scale
     co[:, 1] *= scale
-    me.vertices.foreach_set("co", (co * MM).ravel())
+    me.vertices.foreach_set("co", (co * MM).astype(np.float32).ravel())
     me.update()
 
 
@@ -446,12 +446,12 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
     n = len(me.vertices)
     if not n:
         return
-    co = np.empty(n * 3)
-    me.vertices.foreach_get("co", co)
-    co = co.reshape(-1, 3) / MM
-    nor = np.empty(n * 3)
-    me.vertex_normals.foreach_get("vector", nor)
-    nor = nor.reshape(-1, 3)
+    co_buf = np.empty(n * 3, dtype=np.float32)
+    me.vertices.foreach_get("co", co_buf)
+    co = co_buf.astype(np.float64).reshape(-1, 3) / MM
+    nor_buf = np.empty(n * 3, dtype=np.float32)
+    me.vertex_normals.foreach_get("vector", nor_buf)
+    nor = nor_buf.astype(np.float64).reshape(-1, 3)
     r = np.hypot(co[:, 0], co[:, 1])
     th = np.arctan2(co[:, 1], co[:, 0])
     outward = nor[:, 0] * np.cos(th) + nor[:, 1] * np.sin(th) > 0.2
@@ -517,7 +517,7 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
         if len(moved_s):
             m_idx = grid_idx[moved_s]
             co[m_idx] -= nor[m_idx] * disp_out[moved_s, None]
-        me.vertices.foreach_set("co", (co * MM).ravel())
+        me.vertices.foreach_set("co", (co * MM).astype(np.float32).ravel())
         me.update()
         return
 
@@ -1360,7 +1360,7 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
     co[order, 0] = co_x
     co[order, 1] = co_y
     co[order, 2] = co_z
-    me.vertices.foreach_set("co", (co * MM).ravel())
+    me.vertices.foreach_set("co", (co * MM).astype(np.float32).ravel())
     me.update()
 
 
@@ -2614,7 +2614,7 @@ def soften(me: bpy.types.Mesh, region, iterations: int = 5, factor: float = 0.5)
     me.set_sharp_from_angle(angle=math.radians(40))
     attr = me.attributes.get("sharp_edge")
     if attr is not None:  # keep letters soft even where the angle test marks them sharp
-        rr = np.empty(len(me.vertices) * 3)
+        rr = np.empty(len(me.vertices) * 3, dtype=np.float32)
         me.vertices.foreach_get("co", rr)
         rr = rr.reshape(-1, 3)
         inside = (rr[:, 2] >= z0) & (rr[:, 2] <= z1) & (np.hypot(rr[:, 0], rr[:, 1]) >= r0) & (np.hypot(rr[:, 0], rr[:, 1]) <= r1)
@@ -2632,11 +2632,12 @@ def soften(me: bpy.types.Mesh, region, iterations: int = 5, factor: float = 0.5)
 
 def _arrays(me):
     n = len(me.vertices)
-    co = np.empty(n * 3)
-    me.vertices.foreach_get("co", co)
-    nor = np.empty(n * 3)
-    me.vertex_normals.foreach_get("vector", nor)
-    co_m, nor = co.reshape(-1, 3), nor.reshape(-1, 3)
+    co_buf = np.empty(n * 3, dtype=np.float32)
+    me.vertices.foreach_get("co", co_buf)
+    nor_buf = np.empty(n * 3, dtype=np.float32)
+    me.vertex_normals.foreach_get("vector", nor_buf)
+    co_m = co_buf.astype(np.float64).reshape(-1, 3)
+    nor = nor_buf.astype(np.float64).reshape(-1, 3)
     co_mm = co_m / MM
     r = np.hypot(co_mm[:, 0], co_mm[:, 1])
     radial = (co_mm[:, 0] * nor[:, 0] + co_mm[:, 1] * nor[:, 1]) / np.maximum(r, 1e-6)
@@ -2686,14 +2687,14 @@ def edge_attr(me, lo: float = 0.08, hi: float = 0.30, co: np.ndarray | None = No
     their dirt and collect the most dings (see materials.py)."""
     n = len(me.vertices)
     if co is None:
-        co = np.empty(n * 3)
-        me.vertices.foreach_get("co", co)
-        co = co.reshape(-1, 3)
+        co_buf = np.empty(n * 3, dtype=np.float32)
+        me.vertices.foreach_get("co", co_buf)
+        co = co_buf.astype(np.float64).reshape(-1, 3)
     if nor is None:
-        nor = np.empty(n * 3)
-        me.vertex_normals.foreach_get("vector", nor)
-        nor = nor.reshape(-1, 3)
-    ev = np.empty(len(me.edges) * 2, dtype=np.int64)
+        nor_buf = np.empty(n * 3, dtype=np.float32)
+        me.vertex_normals.foreach_get("vector", nor_buf)
+        nor = nor_buf.astype(np.float64).reshape(-1, 3)
+    ev = np.empty(len(me.edges) * 2, dtype=np.int32)
     me.edges.foreach_get("vertices", ev)
     ev = ev.reshape(-1, 2)
     v0, v1 = ev[:, 0], ev[:, 1]
@@ -2729,9 +2730,9 @@ def flatten_head(me, depth: float) -> None:
     Letter walls stay smooth so the strokes still read as soft.
     """
     n = len(me.polygons)
-    nor = np.empty(n * 3)
+    nor = np.empty(n * 3, dtype=np.float32)
     me.polygons.foreach_get("normal", nor)
-    cen = np.empty(n * 3)
+    cen = np.empty(n * 3, dtype=np.float32)
     me.polygons.foreach_get("center", cen)
     nz, z = nor.reshape(-1, 3)[:, 2], cen.reshape(-1, 3)[:, 2] / MM
     flat = (nz < -0.98) & (z > -0.4) & (z < depth + 0.1)
@@ -2751,7 +2752,7 @@ def primer_attrs(me, case) -> tuple[np.ndarray, np.ndarray]:
 def paint_tip(me, bullet, length: float, slot: int) -> None:
     """Put material ``slot`` on the jacket faces within ``length`` mm of the bullet's tip."""
     n = len(me.polygons)
-    centres = np.empty(n * 3)
+    centres = np.empty(n * 3, dtype=np.float32)
     me.polygons.foreach_get("center", centres)
     z = centres.reshape(-1, 3)[:, 2] / MM
     mats = np.empty(n, dtype=np.int32)

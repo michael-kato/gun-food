@@ -68,15 +68,15 @@ class _ArrayProp:
         seq[:] = self._data.ravel()
 
     def foreach_set(self, _attr: str, seq: np.ndarray) -> None:
-        self._data[:] = np.asarray(seq, dtype=np.float64).reshape(-1, 3)
+        self._data[:] = np.asarray(seq, dtype=np.float32).reshape(-1, 3)
 
 
 class FakeMesh:
     """Minimal stand-in for ``bpy.types.Mesh`` supporting ``press_flats`` and ``micro_relief``."""
 
     def __init__(self, co_m: np.ndarray, normals: np.ndarray):
-        self._co = np.asarray(co_m, dtype=np.float64).copy()
-        self._nor = np.asarray(normals, dtype=np.float64).copy()
+        self._co = np.asarray(co_m, dtype=np.float32).copy()
+        self._nor = np.asarray(normals, dtype=np.float32).copy()
         self.vertices = _ArrayProp(self._co)
         self.vertex_normals = _ArrayProp(self._nor)
         self.updated = 0

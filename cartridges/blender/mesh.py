@@ -93,11 +93,11 @@ def lathe(name: str, profile, segments: int, offset=None, relief: MicroRelief | 
     n = len(profile)
     r = np.fromiter((p[0] for p in profile), dtype=np.float64, count=n)
     z = np.fromiter((p[1] for p in profile), dtype=np.float64, count=n)
-    mat_arr = np.fromiter((p[2] for p in profile), dtype=np.uint32, count=n)
+    mat_arr = np.fromiter((p[2] for p in profile), dtype=np.int32, count=n)
 
     is_pole = r < 1e-6
-    ring_counts = np.where(is_pole, 1, segments).astype(np.uint32)
-    ring_starts = np.empty(n, dtype=np.uint32)
+    ring_counts = np.where(is_pole, 1, segments).astype(np.int32)
+    ring_starts = np.empty(n, dtype=np.int32)
     if n > 0:
         ring_starts[0] = 0
         if n > 1:
@@ -130,7 +130,7 @@ def lathe(name: str, profile, segments: int, offset=None, relief: MicroRelief | 
         if relief is not None and relief.amount > 0:
             rr = _apply_micro_relief_grid(rr, z_np, th, relief.amount, relief.seed, relief.edges, relief.waves)
         rr_m = rr * MM
-        v_idx = (ring_starts[non_pole_idx, None] + np.arange(segments, dtype=np.uint32)[None, :]).ravel()
+        v_idx = (ring_starts[non_pole_idx, None] + np.arange(segments, dtype=np.int32)[None, :]).ravel()
         verts[v_idx, 0] = (rr_m * cs[None, :]).ravel()
         verts[v_idx, 1] = (rr_m * sn[None, :]).ravel()
         verts[v_idx, 2] = np.repeat(z_np * MM, segments)
@@ -159,30 +159,30 @@ def lathe(name: str, profile, segments: int, offset=None, relief: MicroRelief | 
 
     num_polys = num_bands * segments
     if num_polys > 0:
-        band_poly_len = np.where((an_v == 1) | (bn_v == 1), 3, 4).astype(np.uint32)
+        band_poly_len = np.where((an_v == 1) | (bn_v == 1), 3, 4).astype(np.int32)
         loop_total = np.repeat(band_poly_len, segments)
         material_index = np.repeat(mat_v, segments)
-        loop_start = np.empty(num_polys, dtype=np.uint32)
+        loop_start = np.empty(num_polys, dtype=np.int32)
         loop_start[0] = 0
         if num_polys > 1:
             np.cumsum(loop_total[:-1], out=loop_start[1:])
         total_loops = int(loop_start[-1] + loop_total[-1])
 
         band_loop_counts = band_poly_len * segments
-        band_loop_starts = np.empty(num_bands, dtype=np.uint32)
+        band_loop_starts = np.empty(num_bands, dtype=np.int32)
         band_loop_starts[0] = 0
         if num_bands > 1:
             np.cumsum(band_loop_counts[:-1], out=band_loop_starts[1:])
 
-        k = np.arange(segments, dtype=np.uint32)
+        k = np.arange(segments, dtype=np.int32)
         k2 = (k + 1) % segments
-        vertex_index = np.empty(total_loops, dtype=np.uint32)
+        vertex_index = np.empty(total_loops, dtype=np.int32)
 
         q_idx = np.nonzero((an_v > 1) & (bn_v > 1))[0]
         if q_idx.size:
             qa = a0_v[q_idx, None]
             qb = b0_v[q_idx, None]
-            quads = np.empty((q_idx.size, segments, 4), dtype=np.uint32)
+            quads = np.empty((q_idx.size, segments, 4), dtype=np.int32)
             if not flip:
                 quads[:, :, 0] = qa + k
                 quads[:, :, 1] = qa + k2
@@ -193,14 +193,14 @@ def lathe(name: str, profile, segments: int, offset=None, relief: MicroRelief | 
                 quads[:, :, 1] = qb + k2
                 quads[:, :, 2] = qa + k2
                 quads[:, :, 3] = qa + k
-            q_loop_idx = (band_loop_starts[q_idx, None] + np.arange(segments * 4, dtype=np.uint32)[None, :]).ravel()
+            q_loop_idx = (band_loop_starts[q_idx, None] + np.arange(segments * 4, dtype=np.int32)[None, :]).ravel()
             vertex_index[q_loop_idx] = quads.ravel()
 
         ta_idx = np.nonzero(an_v == 1)[0]
         if ta_idx.size:
             ta_a = a0_v[ta_idx, None]
             ta_b = b0_v[ta_idx, None]
-            tris = np.empty((ta_idx.size, segments, 3), dtype=np.uint32)
+            tris = np.empty((ta_idx.size, segments, 3), dtype=np.int32)
             if not flip:
                 tris[:, :, 0] = ta_a
                 tris[:, :, 1] = ta_b + k2
@@ -209,14 +209,14 @@ def lathe(name: str, profile, segments: int, offset=None, relief: MicroRelief | 
                 tris[:, :, 0] = ta_b + k
                 tris[:, :, 1] = ta_b + k2
                 tris[:, :, 2] = ta_a
-            ta_loop_idx = (band_loop_starts[ta_idx, None] + np.arange(segments * 3, dtype=np.uint32)[None, :]).ravel()
+            ta_loop_idx = (band_loop_starts[ta_idx, None] + np.arange(segments * 3, dtype=np.int32)[None, :]).ravel()
             vertex_index[ta_loop_idx] = tris.ravel()
 
         tb_idx = np.nonzero(bn_v == 1)[0]
         if tb_idx.size:
             tb_a = a0_v[tb_idx, None]
             tb_b = b0_v[tb_idx, None]
-            tris = np.empty((tb_idx.size, segments, 3), dtype=np.uint32)
+            tris = np.empty((tb_idx.size, segments, 3), dtype=np.int32)
             if not flip:
                 tris[:, :, 0] = tb_a + k
                 tris[:, :, 1] = tb_a + k2
@@ -225,7 +225,7 @@ def lathe(name: str, profile, segments: int, offset=None, relief: MicroRelief | 
                 tris[:, :, 0] = tb_b
                 tris[:, :, 1] = tb_a + k2
                 tris[:, :, 2] = tb_a + k
-            tb_loop_idx = (band_loop_starts[tb_idx, None] + np.arange(segments * 3, dtype=np.uint32)[None, :]).ravel()
+            tb_loop_idx = (band_loop_starts[tb_idx, None] + np.arange(segments * 3, dtype=np.int32)[None, :]).ravel()
             vertex_index[tb_loop_idx] = tris.ravel()
 
     me = bpy.data.meshes.new(name)
@@ -257,9 +257,9 @@ def micro_relief(me: bpy.types.Mesh, amount: float, seed: int, edges=(), waves: 
     if amount <= 0:
         return
     n = len(me.vertices)
-    co = np.empty(n * 3)
-    me.vertices.foreach_get("co", co)
-    co = co.reshape(-1, 3) / MM
+    co_buf = np.empty(n * 3, dtype=np.float32)
+    me.vertices.foreach_get("co", co_buf)
+    co = co_buf.astype(np.float64).reshape(-1, 3) / MM
     r = np.hypot(co[:, 0], co[:, 1])
     th = np.arctan2(co[:, 1], co[:, 0])
     z = co[:, 2]
@@ -274,7 +274,7 @@ def micro_relief(me: bpy.types.Mesh, amount: float, seed: int, edges=(), waves: 
     scale = np.where(r > 1e-6, (r + off) / np.maximum(r, 1e-6), 1.0)
     co[:, 0] *= scale
     co[:, 1] *= scale
-    me.vertices.foreach_set("co", (co * MM).ravel())
+    me.vertices.foreach_set("co", (co * MM).astype(np.float32).ravel())
     me.update()
 
 
@@ -336,7 +336,8 @@ def _run_scratches_on_csr(
             x = (dz_m * ca_m + dt_m * sa_m) / hl_m  # -1..1 along
             one_m_x2 = 1.0 - x * x
             across = (dt_m * ca_m - dz_m * sa_m) - b_m * one_m_x2
-            groove = (np.maximum(0.0, 1.0 - np.abs(across) / w_m) ** 1.5) * np.sqrt(np.maximum(0.0, one_m_x2))
+            g = np.maximum(0.0, 1.0 - np.abs(across) / w_m)
+            groove = g * np.sqrt(g) * np.sqrt(np.maximum(0.0, one_m_x2))
             pos = groove > 0.0
             if pos.any():
                 np.maximum.at(disp_out, v_m[pos], d_m[pos] * groove[pos])
@@ -446,15 +447,15 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
     n = len(me.vertices)
     if not n:
         return
-    co = np.empty(n * 3)
-    me.vertices.foreach_get("co", co)
-    co = co.reshape(-1, 3) / MM
-    nor = np.empty(n * 3)
-    me.vertex_normals.foreach_get("vector", nor)
-    nor = nor.reshape(-1, 3)
+    co_buf = np.empty(n * 3, dtype=np.float32)
+    me.vertices.foreach_get("co", co_buf)
+    co = co_buf.astype(np.float64).reshape(-1, 3) / MM
+    nor_buf = np.empty(n * 3, dtype=np.float32)
+    me.vertex_normals.foreach_get("vector", nor_buf)
+    nor = nor_buf.astype(np.float64).reshape(-1, 3)
     r = np.hypot(co[:, 0], co[:, 1])
     th = np.arctan2(co[:, 1], co[:, 0])
-    outward = nor[:, 0] * np.cos(th) + nor[:, 1] * np.sin(th) > 0.2
+    outward = (nor[:, 0] * co[:, 0] + nor[:, 1] * co[:, 1] > 0.2 * r) | ((r == 0.0) & (nor[:, 0] > 0.2))
 
     two_pi = 2.0 * math.pi
     pi = math.pi
@@ -491,10 +492,15 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
         np.minimum.at(r_min, z_bin, r_raw)
         r_min_list = r_min.tolist()
 
+        n_cells = nz * n_th
         cell = z_bin * n_th + th_bin
-        cell_order = np.argsort(cell)
-        counts = np.bincount(cell, minlength=nz * n_th)
-        offsets = np.empty(nz * n_th + 1, dtype=np.intp)
+        if n_cells <= 65536:
+            cell = cell.astype(np.uint16, copy=False)
+            cell_order = np.argsort(cell, kind="stable")
+        else:
+            cell_order = np.argsort(cell)
+        counts = np.bincount(cell, minlength=n_cells)
+        offsets = np.empty(n_cells + 1, dtype=np.intp)
         offsets[0] = 0
         np.cumsum(counts, out=offsets[1:])
         offsets_list = offsets.tolist()
@@ -517,7 +523,7 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
         if len(moved_s):
             m_idx = grid_idx[moved_s]
             co[m_idx] -= nor[m_idx] * disp_out[moved_s, None]
-        me.vertices.foreach_set("co", (co * MM).ravel())
+        me.vertices.foreach_set("co", (co * MM).astype(np.float32).ravel())
         me.update()
         return
 
@@ -545,7 +551,11 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
 
     n_cells = nz * n_th
     cell = z_bin * n_th + th_bin
-    order = np.argsort(cell)
+    if n_cells <= 65536:
+        cell = cell.astype(np.uint16, copy=False)
+        order = np.argsort(cell, kind="stable")
+    else:
+        order = np.argsort(cell)
     counts = np.bincount(cell, minlength=n_cells)
     offsets = np.empty(n_cells + 1, dtype=np.intp)
     offsets[0] = 0
@@ -656,8 +666,7 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
             waves[min_w][1].append(f)
             wave_boxes[min_w].append((fz_lo, fz_hi, f_th, f_dth))
 
-    track_moved = bool(scratches) and bool(n_out)
-    moved = np.zeros(n, dtype=bool) if track_moved else None
+    moved = np.zeros(n, dtype=bool)
     wave_owner = np.empty(n, dtype=np.int32)
     z_slack = 0.0
     xy_slack = 0.0
@@ -990,38 +999,71 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
         co_, so_ = math.cos(f.orient), math.sin(f.orient)
         xr = x * co_ + y * so_
         yr = (y * co_ - x * so_) * f.aspect
-        psi = np.arctan2(yr, xr)
-        outline = 1.0 + sum(ha * np.cos(hk * psi + hph) for hk, ha, hph in f.wobble)
-        s = np.hypot(xr, yr) / f.radius / np.maximum(outline, 0.4)
-        inside = s < 1.0
-        if not inside.any():
-            return
-        vm_in = vm[inside]
-        along_in = along[inside]
-        s_in = s[inside]
+        dist = np.hypot(xr, yr)
+        if not f.wobble:
+            s = dist / f.radius
+            inside = s < 1.0
+            if not inside.any():
+                return
+            vm_in = vm[inside]
+            along_in = along[inside]
+            s_in = s[inside]
+        else:
+            max_outline = max(0.4, 1.0 + sum(abs(ha) for _, ha, _ in f.wobble)) * (1.0 + 1e-12)
+            cand = dist < f.radius * max_outline
+            if not cand.any():
+                return
+            xr_c = xr[cand]
+            yr_c = yr[cand]
+            dist_c = dist[cand]
+            psi = np.arctan2(yr_c, xr_c)
+            outline = 1.0 + sum(ha * np.cos(hk * psi + hph) for hk, ha, hph in f.wobble)
+            s_c = dist_c / f.radius / np.maximum(outline, 0.4)
+            inside = s_c < 1.0
+            if not inside.any():
+                return
+            vm_in = vm[cand][inside]
+            along_in = along[cand][inside]
+            s_in = s_c[inside]
         cap_f = min(f.max_depth, FLAT_DEPTH * f.radius) / max(f.strength, 1e-3)
         h_in = np.maximum(along_in - max(float(along_in.min()), -cap_f), 0.0)
         dish = f.cup * float(h_in.max()) * (1.0 - s_in * s_in)
         u = np.minimum((1.0 - s_in) / 0.35, 1.0)
         disp = f.strength * (h_in + dish) * u * u * (3.0 - 2.0 * u)
 
-        co_x[vm_in] -= disp * nrmx
-        co_y[vm_in] -= disp * nrmy
-        co_z[vm_in] -= disp * nrmz
+        dx_step = disp * nrmx
+        dy_step = disp * nrmy
+        dz_step = disp * nrmz
+        co_x[vm_in] -= dx_step
+        co_y[vm_in] -= dy_step
+        co_z[vm_in] -= dz_step
 
-        orig_in = order[vm_in]
-        ddx = co_x[vm_in] - co[orig_in, 0]
-        ddy = co_y[vm_in] - co[orig_in, 1]
-        ddz = co_z[vm_in] - co[orig_in, 2]
-        dxy_sq = float((ddx * ddx + ddy * ddy).max())
+        already = moved[vm_in]
+        if already.any():
+            vm_old = vm_in[already]
+            orig_old = order[vm_old]
+            ddx = co_x[vm_old] - co[orig_old, 0]
+            ddy = co_y[vm_old] - co[orig_old, 1]
+            ddz = co_z[vm_old] - co[orig_old, 2]
+            dxy_sq = float((ddx * ddx + ddy * ddy).max())
+            dz_max = float(np.abs(ddz).max())
+            if not already.all():
+                fresh = ~already
+                dxy_sq_new = float((dx_step[fresh] * dx_step[fresh] + dy_step[fresh] * dy_step[fresh]).max())
+                if dxy_sq_new > dxy_sq:
+                    dxy_sq = dxy_sq_new
+                dz_max_new = float(np.abs(dz_step[fresh]).max())
+                if dz_max_new > dz_max:
+                    dz_max = dz_max_new
+        else:
+            dxy_sq = float((dx_step * dx_step + dy_step * dy_step).max())
+            dz_max = float(np.abs(dz_step).max())
         if dxy_sq > xy_slack_sq:
             xy_slack_sq = dxy_sq
             xy_slack = math.sqrt(dxy_sq)
-        dz_max = float(np.abs(ddz).max())
         if dz_max > z_slack:
             z_slack = dz_max
-        if track_moved:
-            moved[vm_in] = True
+        moved[vm_in] = True
 
     def _apply_wave(is_tip: bool, wave: list) -> None:
         nonlocal z_slack, xy_slack, xy_slack_sq
@@ -1139,14 +1181,25 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
         cap = np.empty(w_len, dtype=np.float64)
 
         max_h = 0
+        use_cheb235 = True
         for f in wave:
             nh = len(f.wobble)
             if nh > max_h:
                 max_h = nh
+            if use_cheb235:
+                for hk, _, _ in f.wobble:
+                    if hk != 2 and hk != 3 and hk != 5:
+                        use_cheb235 = False
+                        break
         if max_h:
-            wk = np.zeros((w_len, max_h), dtype=np.float64)
-            wa = np.zeros((w_len, max_h), dtype=np.float64)
-            wph = np.zeros((w_len, max_h), dtype=np.float64)
+            max_rad = np.empty(w_len, dtype=np.float64)
+            if use_cheb235:
+                wc = np.zeros((6, w_len), dtype=np.float64)
+                wc2, ws2, wc3, ws3, wc5, ws5 = wc[0], wc[1], wc[2], wc[3], wc[4], wc[5]
+            else:
+                wk = np.zeros((w_len, max_h), dtype=np.float64)
+                wa = np.zeros((w_len, max_h), dtype=np.float64)
+                wph = np.zeros((w_len, max_h), dtype=np.float64)
 
         b_starts: list[int] = []
         b_lengths: list[int] = []
@@ -1168,10 +1221,29 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
             strength[j] = f.strength
             cup[j] = f.cup
             cap[j] = min(f.max_depth, FLAT_DEPTH * f.radius) / max(f.strength, 1e-3)
-            for h_i, (hk, ha, hph) in enumerate(f.wobble):
-                wk[j, h_i] = hk
-                wa[j, h_i] = ha
-                wph[j, h_i] = hph
+            if max_h:
+                sum_abs_ha = 0.0
+                if use_cheb235:
+                    for hk, ha, hph in f.wobble:
+                        sum_abs_ha += abs(ha)
+                        c_ph = ha * math.cos(hph)
+                        s_ph = ha * math.sin(hph)
+                        if hk == 2:
+                            wc2[j] += c_ph
+                            ws2[j] += s_ph
+                        elif hk == 3:
+                            wc3[j] += c_ph
+                            ws3[j] += s_ph
+                        else:
+                            wc5[j] += c_ph
+                            ws5[j] += s_ph
+                else:
+                    for h_i, (hk, ha, hph) in enumerate(f.wobble):
+                        sum_abs_ha += abs(ha)
+                        wk[j, h_i] = hk
+                        wa[j, h_i] = ha
+                        wph[j, h_i] = hph
+                max_rad[j] = f.radius * max(0.4, 1.0 + sum_abs_ha) * (1.0 + 1e-12)
 
             half_z = r_bound + z_slack + 1e-6
             z_lo = cz - half_z
@@ -1274,23 +1346,64 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
         so_m = sin_o[fm]
         xr = x * co_m + y * so_m
         yr = (y * co_m - x * so_m) * aspect[fm]
-        psi = np.arctan2(yr, xr)
+        dist = np.hypot(xr, yr)
         if max_h == 0:
-            outline = 1.0
+            s = dist / radius[fm]
+            inside = s < 1.0
+            if not inside.any():
+                return
+            vm_in = vm[inside]
+            fm_in = fm[inside]
+            along_in = along[inside]
+            s_in = s[inside]
         else:
-            w_sum = wa[fm, 0] * np.cos(wk[fm, 0] * psi + wph[fm, 0])
-            for h_i in range(1, max_h):
-                w_sum += wa[fm, h_i] * np.cos(wk[fm, h_i] * psi + wph[fm, h_i])
-            outline = 1.0 + w_sum
-        s = np.hypot(xr, yr) / radius[fm] / np.maximum(outline, 0.4)
-        inside = s < 1.0
-        if not inside.any():
-            return
-
-        vm_in = vm[inside]
-        fm_in = fm[inside]
-        along_in = along[inside]
-        s_in = s[inside]
+            cand = dist < max_rad[fm]
+            if not cand.any():
+                return
+            xr_c = xr[cand]
+            yr_c = yr[cand]
+            dist_c = dist[cand]
+            fm_c = fm[cand]
+            if use_cheb235:
+                zero_d = dist_c == 0.0
+                if zero_d.any():
+                    inv_d = np.zeros_like(dist_c)
+                    nz_d = ~zero_d
+                    inv_d[nz_d] = 1.0 / dist_c[nz_d]
+                    c1 = xr_c * inv_d
+                    s1 = yr_c * inv_d
+                    c1[zero_d] = 1.0
+                    s1[zero_d] = 0.0
+                else:
+                    inv_d = 1.0 / dist_c
+                    c1 = xr_c * inv_d
+                    s1 = yr_c * inv_d
+                c2 = c1 * c1 - s1 * s1
+                s2 = 2.0 * s1 * c1
+                c3 = c2 * c1 - s2 * s1
+                s3 = s2 * c1 + c2 * s1
+                c5 = c2 * c3 - s2 * s3
+                s5 = s2 * c3 + c2 * s3
+                outline = (
+                    1.0
+                    + wc2[fm_c] * c2 - ws2[fm_c] * s2
+                    + wc3[fm_c] * c3 - ws3[fm_c] * s3
+                    + wc5[fm_c] * c5 - ws5[fm_c] * s5
+                )
+            else:
+                psi = np.arctan2(yr_c, xr_c)
+                w_sum = wa[fm_c, 0] * np.cos(wk[fm_c, 0] * psi + wph[fm_c, 0])
+                for h_i in range(1, max_h):
+                    w_sum += wa[fm_c, h_i] * np.cos(wk[fm_c, h_i] * psi + wph[fm_c, h_i])
+                outline = 1.0 + w_sum
+            s_c = dist_c / radius[fm_c] / np.maximum(outline, 0.4)
+            inside = s_c < 1.0
+            if not inside.any():
+                return
+            vm_in = vm[cand][inside]
+            fm_in = fm_c[inside]
+            along_in = along[cand][inside]
+            s_in = s_c[inside]
 
         along_min = np.full(w_len, math.inf, dtype=np.float64)
         np.minimum.at(along_min, fm_in, along_in)
@@ -1302,38 +1415,53 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
         u = np.minimum((1.0 - s_in) / 0.35, 1.0)
         disp = strength[fm_in] * (h_in + dish) * u * u * (3.0 - 2.0 * u)
 
-        co_x[vm_in] -= disp * nrm_x[fm_in]
-        co_y[vm_in] -= disp * nrm_y[fm_in]
-        co_z[vm_in] -= disp * nrm_z[fm_in]
+        dx_step = disp * nrm_x[fm_in]
+        dy_step = disp * nrm_y[fm_in]
+        dz_step = disp * nrm_z[fm_in]
+        co_x[vm_in] -= dx_step
+        co_y[vm_in] -= dy_step
+        co_z[vm_in] -= dz_step
 
-        orig_in = order[vm_in]
-        ddx = co_x[vm_in] - co[orig_in, 0]
-        ddy = co_y[vm_in] - co[orig_in, 1]
-        ddz = co_z[vm_in] - co[orig_in, 2]
-        dxy_sq = float((ddx * ddx + ddy * ddy).max())
+        already = moved[vm_in]
+        if already.any():
+            vm_old = vm_in[already]
+            orig_old = order[vm_old]
+            ddx = co_x[vm_old] - co[orig_old, 0]
+            ddy = co_y[vm_old] - co[orig_old, 1]
+            ddz = co_z[vm_old] - co[orig_old, 2]
+            dxy_sq = float((ddx * ddx + ddy * ddy).max())
+            dz_max = float(np.abs(ddz).max())
+            if not already.all():
+                fresh = ~already
+                dxy_sq_new = float((dx_step[fresh] * dx_step[fresh] + dy_step[fresh] * dy_step[fresh]).max())
+                if dxy_sq_new > dxy_sq:
+                    dxy_sq = dxy_sq_new
+                dz_max_new = float(np.abs(dz_step[fresh]).max())
+                if dz_max_new > dz_max:
+                    dz_max = dz_max_new
+        else:
+            dxy_sq = float((dx_step * dx_step + dy_step * dy_step).max())
+            dz_max = float(np.abs(dz_step).max())
         if dxy_sq > xy_slack_sq:
             xy_slack_sq = dxy_sq
             xy_slack = math.sqrt(dxy_sq)
-        dz_max = float(np.abs(ddz).max())
         if dz_max > z_slack:
             z_slack = dz_max
-        if track_moved:
-            moved[vm_in] = True
+        moved[vm_in] = True
 
     for is_tip, wave in waves:
         _apply_wave(is_tip, wave)
 
     if scratches and n_out:
-        if track_moved:
-            mo = np.nonzero(moved[out_grid_pos])[0]
-            if mo.size:
-                mg = out_grid_pos[mo]
-                new_r = np.hypot(co_x[mg], co_y[mg])
-                out_r[mo] = new_r
-                out_th[mo] = np.arctan2(co_y[mg], co_x[mg])
-                row_r_min_arr = np.asarray(row_r_min, dtype=np.float64)
-                np.minimum.at(row_r_min_arr, z_bin[out_orig_idx[mo]], new_r)
-                row_r_min = row_r_min_arr.tolist()
+        mo = np.nonzero(moved[out_grid_pos])[0]
+        if mo.size:
+            mg = out_grid_pos[mo]
+            new_r = np.hypot(co_x[mg], co_y[mg])
+            out_r[mo] = new_r
+            out_th[mo] = np.arctan2(co_y[mg], co_x[mg])
+            row_r_min_arr = np.asarray(row_r_min, dtype=np.float64)
+            np.minimum.at(row_r_min_arr, z_bin[out_orig_idx[mo]], new_r)
+            row_r_min = row_r_min_arr.tolist()
         disp_out = _run_scratches_on_csr(
             scratches,
             co_z[out_grid_pos],
@@ -1360,7 +1488,7 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
     co[order, 0] = co_x
     co[order, 1] = co_y
     co[order, 2] = co_z
-    me.vertices.foreach_set("co", (co * MM).ravel())
+    me.vertices.foreach_set("co", (co * MM).astype(np.float32).ravel())
     me.update()
 
 
@@ -1403,6 +1531,67 @@ SYMBOL_SHAPES = {
 }
 
 
+def _mesh_from_arrays(
+    name: str,
+    co: np.ndarray,
+    lv: np.ndarray,
+    ls: np.ndarray,
+    lt: np.ndarray,
+    mats: np.ndarray | None = None,
+) -> bpy.types.Mesh:
+    """Populate a new ``bpy.types.Mesh`` in bulk via ``foreach_set`` from contiguous NumPy arrays."""
+    me = bpy.data.meshes.new(name)
+    nv = len(co)
+    if nv == 0:
+        return me
+    co32 = np.ascontiguousarray(co, dtype=np.float32)
+    me.vertices.add(nv)
+    me.vertices.foreach_set("co", co32.ravel())
+    if lv.size and lt.size:
+        lv32 = np.ascontiguousarray(lv, dtype=np.int32)
+        ls32 = np.ascontiguousarray(ls, dtype=np.int32)
+        lt32 = np.ascontiguousarray(lt, dtype=np.int32)
+        me.loops.add(int(lv32.size))
+        me.loops.foreach_set("vertex_index", lv32)
+        me.polygons.add(int(lt32.size))
+        me.polygons.foreach_set("loop_start", ls32)
+        me.polygons.foreach_set("loop_total", lt32)
+        if mats is not None:
+            mats32 = np.ascontiguousarray(mats, dtype=np.int32)
+            me.polygons.foreach_set("material_index", mats32)
+    me.update(calc_edges=True)
+    return me
+
+
+def _precompute_extruded_loops(
+    n_verts: int,
+    faces: tuple[tuple[int, ...], ...],
+    boundary_edges: tuple[tuple[int, int], ...],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Precompute flat int32 extruded loop arrays for top (0..N-1), bottom (N..2N-1), and outward side quads."""
+    if not faces:
+        empty = np.empty(0, dtype=np.int32)
+        return empty, empty, empty
+    lv_list: list[int] = []
+    lt_list: list[int] = []
+    for f in faces:
+        lv_list.extend(f)
+        lt_list.append(len(f))
+    for f in faces:
+        lv_list.extend(n_verts + i for i in reversed(f))
+        lt_list.append(len(f))
+    for u, v in boundary_edges:
+        lv_list.extend((n_verts + u, n_verts + v, v, u))
+        lt_list.append(4)
+    lv = np.array(lv_list, dtype=np.int32)
+    lt = np.array(lt_list, dtype=np.int32)
+    ls = np.empty(lt.size, dtype=np.int32)
+    ls[0] = 0
+    if lt.size > 1:
+        np.cumsum(lt[:-1], out=ls[1:])
+    return lv, ls, lt
+
+
 @dataclass(frozen=True)
 class _Glyph2D:
     """Normalized 2D glyph outline at cap=1.0 in the z=0 plane (pure Python/NumPy, safe across reset_scene)."""
@@ -1412,9 +1601,13 @@ class _Glyph2D:
     boundary_edges: tuple[tuple[int, int], ...]  # directed boundary edges (u, v) with interior on the left
     area: float
     width: float
+    extruded_lv: np.ndarray  # flat int32 loop vertex indices for extruded [top(0..N-1), bot(N..2N-1)]
+    extruded_ls: np.ndarray  # int32 polygon loop_start
+    extruded_lt: np.ndarray  # int32 polygon loop_total
 
 
-_EMPTY_GLYPH_2D = _Glyph2D(np.empty((0, 2), dtype=np.float64), (), (), 0.0, 0.0)
+_EMPTY_I32 = np.empty(0, dtype=np.int32)
+_EMPTY_GLYPH_2D = _Glyph2D(np.empty((0, 2), dtype=np.float64), (), (), 0.0, 0.0, _EMPTY_I32, _EMPTY_I32, _EMPTY_I32)
 _DEFAULT_FONT = "default"
 _glyph_2d_cache: dict[tuple[str, str, float], _Glyph2D | None] = {}
 _glyph_resolved_cache: dict[tuple[str, str, float], _Glyph2D] = {}
@@ -1469,7 +1662,17 @@ def _extract_and_validate_2d(me: bpy.types.Mesh) -> _Glyph2D | None:
             if len(loop.edge.link_faces) == 1
         )
         width = float(verts_xy[:, 0].max() - verts_xy[:, 0].min()) if len(verts_xy) else 0.0
-        return _Glyph2D(verts_xy=verts_xy, faces=faces, boundary_edges=boundary_edges, area=area, width=width)
+        extruded_lv, extruded_ls, extruded_lt = _precompute_extruded_loops(len(verts_xy), faces, boundary_edges)
+        return _Glyph2D(
+            verts_xy=verts_xy,
+            faces=faces,
+            boundary_edges=boundary_edges,
+            area=area,
+            width=width,
+            extruded_lv=extruded_lv,
+            extruded_ls=extruded_ls,
+            extruded_lt=extruded_lt,
+        )
     finally:
         bm.free()
 
@@ -1534,90 +1737,124 @@ def _glyph_width(ch: str, font: str = _DEFAULT_FONT) -> float:
     return w
 
 
-def _append_glyph_bmesh(bm: bmesh.types.BMesh, glyph: _Glyph2D, cap: float, depth: float, xf: Matrix | None = None) -> None:
-    """Extrude a cached normalized 2D glyph to ``[-depth/2, +depth/2]`` (scaled by ``cap``) directly into ``bm``."""
-    if not glyph.faces or depth <= 0.0 or cap <= 0.0:
-        return
-    xy = glyph.verts_xy * cap
-    h = depth / 2.0
-    if xf is None:
-        z_col = np.full((len(xy), 1), h, dtype=np.float64)
-        top_pts = np.hstack((xy, z_col))
-        bot_pts = np.hstack((xy, -z_col))
-    else:
-        m = np.asarray(xf, dtype=np.float64)
-        base = xy @ m[:3, :2].T + m[:3, 3]
-        dz = m[:3, 2] * h
-        top_pts = base + dz
-        bot_pts = base - dz
-    vtop = [bm.verts.new(p) for p in top_pts.tolist()]
-    vbot = [bm.verts.new(p) for p in bot_pts.tolist()]
-    for f in glyph.faces:
-        bm.faces.new([vtop[i] for i in f])
-        bm.faces.new([vbot[i] for i in reversed(f)])
-    for u, v in glyph.boundary_edges:
-        bm.faces.new((vbot[u], vbot[v], vtop[v], vtop[u]))
+def _reverse_loops(lv: np.ndarray, ls: np.ndarray, lt: np.ndarray) -> np.ndarray:
+    """Reverse vertex order within every polygon in flat ``(lv, ls, lt)`` arrays."""
+    if not lv.size:
+        return lv
+    rep_end = np.repeat(2 * ls + lt - 1, lt)
+    return lv[rep_end - np.arange(lv.size, dtype=np.int32)]
 
 
 def _glyph(ch: str, cap: float, depth: float, offset: float = 0.0) -> bpy.types.Mesh:
     """Extruded text, centred on its advance box. ``offset`` grows (+) or thins (-) the strokes."""
     ratio = offset / cap if cap else 0.0
     glyph = _get_glyph_2d(ch, ratio)
-    bm = bmesh.new()
-    try:
-        _append_glyph_bmesh(bm, glyph, cap, depth)
-        bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
-        me = bpy.data.meshes.new("_glyph")
-        bm.to_mesh(me)
-        return me
-    finally:
-        bm.free()
+    if not glyph.extruded_lt.size or depth <= 0.0 or cap <= 0.0:
+        return bpy.data.meshes.new("_glyph")
+    xy = glyph.verts_xy * cap
+    h = depth / 2.0
+    n = len(xy)
+    co = np.empty((2 * n, 3), dtype=np.float64)
+    co[:n, :2] = xy
+    co[:n, 2] = h
+    co[n:, :2] = xy
+    co[n:, 2] = -h
+    return _mesh_from_arrays("_glyph", co, glyph.extruded_lv, glyph.extruded_ls, glyph.extruded_lt)
 
 
-def _circle(r, n):
-    return [(r * math.cos(2 * math.pi * k / n), r * math.sin(2 * math.pi * k / n)) for k in range(n)]
+def _extrude_polygon_2d(xy: np.ndarray, h: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Extrude a CCW 2D polygon ``xy`` to ``[-h, +h]`` with outward-pointing winding."""
+    n = len(xy)
+    co = np.empty((2 * n, 3), dtype=np.float64)
+    co[:n, :2] = xy
+    co[:n, 2] = h
+    co[n:, :2] = xy
+    co[n:, 2] = -h
+    k = np.arange(n, dtype=np.int32)
+    k2 = (k + 1) % n
+    side = np.empty((n, 4), dtype=np.int32)
+    side[:, 0] = n + k
+    side[:, 1] = n + k2
+    side[:, 2] = k2
+    side[:, 3] = k
+    lv = np.concatenate((k, (2 * n - 1) - k, side.ravel()))
+    lt = np.empty(2 + n, dtype=np.int32)
+    lt[0] = n
+    lt[1] = n
+    lt[2:] = 4
+    ls = np.empty(2 + n, dtype=np.int32)
+    ls[0] = 0
+    ls[1] = n
+    ls[2:] = 2 * n + np.arange(0, 4 * n, 4, dtype=np.int32)
+    return co, lv, ls, lt
+
+
+def _shape_arrays(shape, depth: float, offset: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """NumPy ``(co, lv, ls, lt)`` for a procedural shape extruded to +-depth/2 (None if thinned away)."""
+    if depth <= 0.0:
+        return None
+    kind, h = shape[0], depth / 2.0
+    if kind == "annulus":
+        ri, ro = shape[1] - offset, shape[2] + offset
+        if ri < 0.02 or ro - ri < 0.03:
+            return None
+        n = max(24, int(ro * 24))
+        angles = np.arange(n, dtype=np.float64) * (2.0 * math.pi / n)
+        cos_a = np.cos(angles)
+        sin_a = np.sin(angles)
+        co = np.empty((4 * n, 3), dtype=np.float64)
+        co[:n, 0] = ro * cos_a
+        co[:n, 1] = ro * sin_a
+        co[:n, 2] = h
+        co[n : 2 * n, 0] = ro * cos_a
+        co[n : 2 * n, 1] = ro * sin_a
+        co[n : 2 * n, 2] = -h
+        co[2 * n : 3 * n, 0] = ri * cos_a
+        co[2 * n : 3 * n, 1] = ri * sin_a
+        co[2 * n : 3 * n, 2] = h
+        co[3 * n :, 0] = ri * cos_a
+        co[3 * n :, 1] = ri * sin_a
+        co[3 * n :, 2] = -h
+        k = np.arange(n, dtype=np.int32)
+        k2 = (k + 1) % n
+        ot, ob, it, ib = k, n + k, 2 * n + k, 3 * n + k
+        ot2, ob2, it2, ib2 = k2, n + k2, 2 * n + k2, 3 * n + k2
+        quads = np.empty((4 * n, 4), dtype=np.int32)
+        quads[:n, 0], quads[:n, 1], quads[:n, 2], quads[:n, 3] = ot, ot2, it2, it
+        quads[n : 2 * n, 0], quads[n : 2 * n, 1], quads[n : 2 * n, 2], quads[n : 2 * n, 3] = ob2, ob, ib, ib2
+        quads[2 * n : 3 * n, 0], quads[2 * n : 3 * n, 1], quads[2 * n : 3 * n, 2], quads[2 * n : 3 * n, 3] = ob, ob2, ot2, ot
+        quads[3 * n :, 0], quads[3 * n :, 1], quads[3 * n :, 2], quads[3 * n :, 3] = it, it2, ib2, ib
+        lv = quads.ravel()
+        lt = np.full(4 * n, 4, dtype=np.int32)
+        ls = np.arange(0, 16 * n, 4, dtype=np.int32)
+        return co, lv, ls, lt
+    if kind == "disc":
+        r = shape[1] + offset
+        if r < 0.03:
+            return None
+        angles = np.arange(20, dtype=np.float64) * (2.0 * math.pi / 20)
+        xy = np.column_stack((r * np.cos(angles), r * np.sin(angles)))
+        return _extrude_polygon_2d(xy, h)
+    # plus
+    a, w = shape[1] + offset, shape[2] + offset
+    if w < 0.015 or a <= w:
+        return None
+    xy = np.array(
+        [(w, -w), (a, -w), (a, w), (w, w), (w, a), (-w, a), (-w, w), (-a, w), (-a, -w), (-w, -w), (-w, -a), (w, -a)],
+        dtype=np.float64,
+    )
+    return _extrude_polygon_2d(xy, h)
 
 
 def _shape_mesh(shape, cap: float, depth: float, offset: float) -> bpy.types.Mesh | None:
     """Mesh for one shape, extruded to +-depth/2 (None if the offset thins it away)."""
     if isinstance(shape, str):
         return _glyph(shape, cap, depth, offset)
-    kind, h = shape[0], depth / 2
-    verts, faces = [], []
-
-    def loop(pts, z):
-        start = len(verts)
-        verts.extend((x, y, z) for x, y in pts)
-        return list(range(start, start + len(pts)))
-
-    if kind == "annulus":
-        ri, ro = shape[1] - offset, shape[2] + offset
-        if ri < 0.02 or ro - ri < 0.03:
-            return None
-        n = max(24, int(ro * 24))
-        ot, ob, it, ib = loop(_circle(ro, n), h), loop(_circle(ro, n), -h), loop(_circle(ri, n), h), loop(_circle(ri, n), -h)
-        for k in range(n):
-            k2 = (k + 1) % n
-            faces += [(ot[k], ot[k2], it[k2], it[k]), (ob[k2], ob[k], ib[k], ib[k2]), (ob[k], ob[k2], ot[k2], ot[k]), (it[k], it[k2], ib[k2], ib[k])]
-    else:
-        if kind == "disc":
-            r = shape[1] + offset
-            if r < 0.03:
-                return None
-            pts = _circle(r, 20)
-        else:  # plus
-            a, w = shape[1] + offset, shape[2] + offset
-            if w < 0.015 or a <= w:
-                return None
-            pts = [(w, -w), (a, -w), (a, w), (w, w), (w, a), (-w, a), (-w, w), (-a, w), (-a, -w), (-w, -w), (-w, -a), (w, -a)]
-        top, bot = loop(pts, h), loop(pts, -h)
-        n = len(pts)
-        faces += [top, bot[::-1]]
-        faces += [(bot[k], bot[(k + 1) % n], top[(k + 1) % n], top[k]) for k in range(n)]
-    me = bpy.data.meshes.new("_shape")
-    me.from_pydata(verts, [], faces)
-    me.update()
-    return me
+    res = _shape_arrays(shape, depth, offset)
+    if res is None:
+        return None
+    co, lv, ls, lt = res
+    return _mesh_from_arrays("_shape", co, lv, ls, lt)
 
 
 EXTRA_DEPTH = 0.035  # mm, most a mark is struck deeper or shallower than the rest
@@ -1730,30 +1967,61 @@ def _layer(placed, cap, depth, offset, inside, name):
 
     The layer spans ``depth`` mm through the head face, ``inside`` of it on the case side.
     """
-    bm = bmesh.new()
-    offset_ratio = offset / cap if cap else 0.0
-    for shape, m, extra in placed:
-        d = depth + 2 * abs(extra)
-        if isinstance(shape, str):
-            glyph = _get_glyph_2d(shape, offset_ratio)
-            _append_glyph_bmesh(bm, glyph, cap, d, Matrix.Translation((0, 0, -extra)) @ m)
-            continue
-        me = _shape_mesh(shape, cap, d, offset)
-        if me is None:
-            continue
-        me.transform(Matrix.Translation((0, 0, -extra)) @ m)
-        bm.from_mesh(me)
-        bpy.data.meshes.remove(me)
     # Built reading correctly from +Z; the head faces -Z, so turn it over (a rotation, not a
     # mirror) and move it so it cuts into / rises from the head face. Then mm -> metres.
-    xf = Matrix.Scale(MM, 4) @ Matrix.Translation((0, 0, inside - depth / 2)) @ Matrix.Rotation(math.pi, 4, "Y")
-    bmesh.ops.transform(bm, matrix=xf, verts=bm.verts[:])
-    bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=1e-7)  # weld any coincident vertices
-    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
-    me = bpy.data.meshes.new(name)
-    bm.to_mesh(me)
-    bm.free()
-    return me
+    layer_xf = Matrix.Scale(MM, 4) @ Matrix.Translation((0, 0, inside - depth / 2)) @ Matrix.Rotation(math.pi, 4, "Y")
+    layer_m = np.asarray(layer_xf, dtype=np.float64)
+    offset_ratio = offset / cap if cap else 0.0
+
+    co_parts: list[np.ndarray] = []
+    lv_parts: list[np.ndarray] = []
+    lt_parts: list[np.ndarray] = []
+    vert_offset = 0
+
+    for shape, m, extra in placed:
+        d = depth + 2 * abs(extra)
+        if d <= 0.0:
+            continue
+        shape_m = np.array(m, dtype=np.float64, copy=True)
+        shape_m[2, 3] -= extra
+        t_m = layer_m @ shape_m
+        flip = float(np.linalg.det(t_m[:3, :3])) < 0.0
+        if isinstance(shape, str):
+            if cap <= 0.0:
+                continue
+            glyph = _get_glyph_2d(shape, offset_ratio)
+            if not glyph.extruded_lt.size:
+                continue
+            xy = glyph.verts_xy * cap
+            base = xy @ t_m[:3, :2].T + t_m[:3, 3]
+            dz = t_m[:3, 2] * (d / 2.0)
+            pts = np.vstack((base + dz, base - dz))
+            lv = _reverse_loops(glyph.extruded_lv, glyph.extruded_ls, glyph.extruded_lt) if flip else glyph.extruded_lv
+            lt = glyph.extruded_lt
+        else:
+            res = _shape_arrays(shape, d, offset)
+            if res is None:
+                continue
+            s_co, s_lv, s_ls, s_lt = res
+            pts = s_co @ t_m[:3, :3].T + t_m[:3, 3]
+            lv = _reverse_loops(s_lv, s_ls, s_lt) if flip else s_lv
+            lt = s_lt
+        co_parts.append(pts)
+        lv_parts.append(lv + np.int32(vert_offset) if vert_offset else lv)
+        lt_parts.append(lt)
+        vert_offset += len(pts)
+
+    if not co_parts:
+        return bpy.data.meshes.new(name)
+
+    all_co = co_parts[0] if len(co_parts) == 1 else np.vstack(co_parts)
+    all_lv = lv_parts[0] if len(lv_parts) == 1 else np.concatenate(lv_parts)
+    all_lt = lt_parts[0] if len(lt_parts) == 1 else np.concatenate(lt_parts)
+    all_ls = np.empty(all_lt.size, dtype=np.int32)
+    all_ls[0] = 0
+    if all_lt.size > 1:
+        np.cumsum(all_lt[:-1], out=all_ls[1:])
+    return _mesh_from_arrays(name, all_co, all_lv, all_ls, all_lt)
 
 
 def _free_angle(phi, taken, step=math.radians(12), tries=8):
@@ -2063,13 +2331,11 @@ def _slice_and_cap_head(me: bpy.types.Mesh, z_cut_mm: float, tool_max_z_mm: floa
     h_lv = h_remap[h_lv_orig]
     h_co = co[h_orig_verts]
 
+    head_me = _mesh_from_arrays("_head_sub", h_co, h_lv, h_ls, h_lt)
     bm = bmesh.new()
+    ok = False
     try:
-        bm_verts = [bm.verts.new(p) for p in h_co.tolist()]
-        for i in range(head_idx.size):
-            s = int(h_ls[i])
-            t = int(h_lt[i])
-            bm.faces.new([bm_verts[int(h_lv[s + j])] for j in range(t)])
+        bm.from_mesh(head_me)
         bm.edges.ensure_lookup_table()
 
         b_edges = []
@@ -2146,14 +2412,16 @@ def _slice_and_cap_head(me: bpy.types.Mesh, z_cut_mm: float, tool_max_z_mm: floa
             if bm.calc_volume(signed=True) <= 0.0:
                 return None
 
-        head_me = bpy.data.meshes.new("_head_sub")
         bm.to_mesh(head_me)
         # Two slots so material_index == 1 on cap faces survives MANIFOLD and EXACT booleans.
         mat0 = me.materials[0] if len(me.materials) else None
         head_me.materials.append(mat0)
         head_me.materials.append(mat0)
+        ok = True
     finally:
         bm.free()
+        if not ok:
+            bpy.data.meshes.remove(head_me)
 
     slice_info = {
         "b_co": b_co,
@@ -2474,7 +2742,7 @@ def soften(me: bpy.types.Mesh, region, iterations: int = 5, factor: float = 0.5)
     me.set_sharp_from_angle(angle=math.radians(40))
     attr = me.attributes.get("sharp_edge")
     if attr is not None:  # keep letters soft even where the angle test marks them sharp
-        rr = np.empty(len(me.vertices) * 3)
+        rr = np.empty(len(me.vertices) * 3, dtype=np.float32)
         me.vertices.foreach_get("co", rr)
         rr = rr.reshape(-1, 3)
         inside = (rr[:, 2] >= z0) & (rr[:, 2] <= z1) & (np.hypot(rr[:, 0], rr[:, 1]) >= r0) & (np.hypot(rr[:, 0], rr[:, 1]) <= r1)
@@ -2492,11 +2760,12 @@ def soften(me: bpy.types.Mesh, region, iterations: int = 5, factor: float = 0.5)
 
 def _arrays(me):
     n = len(me.vertices)
-    co = np.empty(n * 3)
-    me.vertices.foreach_get("co", co)
-    nor = np.empty(n * 3)
-    me.vertex_normals.foreach_get("vector", nor)
-    co_m, nor = co.reshape(-1, 3), nor.reshape(-1, 3)
+    co_buf = np.empty(n * 3, dtype=np.float32)
+    me.vertices.foreach_get("co", co_buf)
+    nor_buf = np.empty(n * 3, dtype=np.float32)
+    me.vertex_normals.foreach_get("vector", nor_buf)
+    co_m = co_buf.astype(np.float64).reshape(-1, 3)
+    nor = nor_buf.astype(np.float64).reshape(-1, 3)
     co_mm = co_m / MM
     r = np.hypot(co_mm[:, 0], co_mm[:, 1])
     radial = (co_mm[:, 0] * nor[:, 0] + co_mm[:, 1] * nor[:, 1]) / np.maximum(r, 1e-6)
@@ -2546,14 +2815,14 @@ def edge_attr(me, lo: float = 0.08, hi: float = 0.30, co: np.ndarray | None = No
     their dirt and collect the most dings (see materials.py)."""
     n = len(me.vertices)
     if co is None:
-        co = np.empty(n * 3)
-        me.vertices.foreach_get("co", co)
-        co = co.reshape(-1, 3)
+        co_buf = np.empty(n * 3, dtype=np.float32)
+        me.vertices.foreach_get("co", co_buf)
+        co = co_buf.astype(np.float64).reshape(-1, 3)
     if nor is None:
-        nor = np.empty(n * 3)
-        me.vertex_normals.foreach_get("vector", nor)
-        nor = nor.reshape(-1, 3)
-    ev = np.empty(len(me.edges) * 2, dtype=np.int64)
+        nor_buf = np.empty(n * 3, dtype=np.float32)
+        me.vertex_normals.foreach_get("vector", nor_buf)
+        nor = nor_buf.astype(np.float64).reshape(-1, 3)
+    ev = np.empty(len(me.edges) * 2, dtype=np.int32)
     me.edges.foreach_get("vertices", ev)
     ev = ev.reshape(-1, 2)
     v0, v1 = ev[:, 0], ev[:, 1]
@@ -2589,9 +2858,9 @@ def flatten_head(me, depth: float) -> None:
     Letter walls stay smooth so the strokes still read as soft.
     """
     n = len(me.polygons)
-    nor = np.empty(n * 3)
+    nor = np.empty(n * 3, dtype=np.float32)
     me.polygons.foreach_get("normal", nor)
-    cen = np.empty(n * 3)
+    cen = np.empty(n * 3, dtype=np.float32)
     me.polygons.foreach_get("center", cen)
     nz, z = nor.reshape(-1, 3)[:, 2], cen.reshape(-1, 3)[:, 2] / MM
     flat = (nz < -0.98) & (z > -0.4) & (z < depth + 0.1)
@@ -2611,7 +2880,7 @@ def primer_attrs(me, case) -> tuple[np.ndarray, np.ndarray]:
 def paint_tip(me, bullet, length: float, slot: int) -> None:
     """Put material ``slot`` on the jacket faces within ``length`` mm of the bullet's tip."""
     n = len(me.polygons)
-    centres = np.empty(n * 3)
+    centres = np.empty(n * 3, dtype=np.float32)
     me.polygons.foreach_get("center", centres)
     z = centres.reshape(-1, 3)[:, 2] / MM
     mats = np.empty(n, dtype=np.int32)

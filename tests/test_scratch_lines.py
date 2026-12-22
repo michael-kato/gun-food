@@ -53,7 +53,7 @@ scratch_lines = mesh_mod.scratch_lines
 
 class _FakeVertices:
     def __init__(self, co_m: np.ndarray):
-        self._co = co_m.astype(np.float64, copy=True)
+        self._co = co_m.astype(np.float32, copy=True)
 
     def __len__(self) -> int:
         return len(self._co)
@@ -64,12 +64,12 @@ class _FakeVertices:
 
     def foreach_set(self, attr: str, values: np.ndarray) -> None:
         assert attr == "co"
-        self._co = np.asarray(values, dtype=np.float64).reshape(-1, 3).copy()
+        self._co = np.asarray(values, dtype=np.float32).reshape(-1, 3).copy()
 
 
 class _FakeNormals:
     def __init__(self, nor: np.ndarray):
-        self._nor = nor.astype(np.float64, copy=True)
+        self._nor = nor.astype(np.float32, copy=True)
 
     def foreach_get(self, attr: str, out: np.ndarray) -> None:
         assert attr == "vector"
@@ -84,7 +84,7 @@ class _FakeMesh:
 
     @property
     def co_mm(self) -> np.ndarray:
-        return self.vertices._co / MM
+        return self.vertices._co.astype(np.float64) / MM
 
     def update(self) -> None:
         self.update_calls += 1
@@ -173,11 +173,12 @@ def test_indexed_matches_linear_on_synthetic_overlapping_scratches():
     _scratch_lines_linear(me_ref, scratches)
     scratch_lines(me_opt, scratches)
 
-    np.testing.assert_array_equal(me_opt.co_mm, me_ref.co_mm)
+    np.testing.assert_allclose(me_opt.co_mm, me_ref.co_mm, rtol=0.0, atol=1e-15)
     assert me_opt.update_calls == 1
     # Verify scratches actually moved outer vertices and left inner vertices untouched
-    delta = np.linalg.norm(me_opt.co_mm - co, axis=1)
-    r_orig = np.hypot(co[:, 0], co[:, 1])
+    co_init = _FakeMesh(co, nor).co_mm
+    delta = np.linalg.norm(me_opt.co_mm - co_init, axis=1)
+    r_orig = np.hypot(co_init[:, 0], co_init[:, 1])
     assert delta[r_orig > 4.5].max() > 1e-3
     assert delta[r_orig < 4.5].max() < 1e-12
 
@@ -187,8 +188,9 @@ def test_edge_cases_empty_and_zero_outer_and_nonpositive_reach():
 
     # Empty scratches: no-op
     me = _FakeMesh(co, nor)
+    co_init = me.co_mm.copy()
     scratch_lines(me, [])
-    np.testing.assert_array_equal(me.co_mm, co)
+    np.testing.assert_array_equal(me.co_mm, co_init)
     assert me.update_calls == 0
 
     # Zero outer vertices (all normals inward): early return, no-op
@@ -196,7 +198,7 @@ def test_edge_cases_empty_and_zero_outer_and_nonpositive_reach():
     inward_nor = np.column_stack([-np.cos(th), -np.sin(th), np.zeros_like(th)])
     me_in = _FakeMesh(co, inward_nor)
     scratch_lines(me_in, [variation.Scratch(z=10.0, theta=0.0, angle=0.0, length=2.0, width=0.2, depth=0.05)])
-    np.testing.assert_array_equal(me_in.co_mm, co)
+    np.testing.assert_array_equal(me_in.co_mm, co_init)
     assert me_in.update_calls == 0
 
     # Empty mesh (0 vertices): early return, no-op
@@ -208,7 +210,7 @@ def test_edge_cases_empty_and_zero_outer_and_nonpositive_reach():
     # Scratch with reach <= 0: skipped cleanly
     me_zero = _FakeMesh(co, nor)
     scratch_lines(me_zero, [variation.Scratch(z=10.0, theta=0.0, angle=0.0, length=0.0, width=0.0, depth=0.05, bend=0.0)])
-    np.testing.assert_array_equal(me_zero.co_mm, co)
+    np.testing.assert_array_equal(me_zero.co_mm, co_init)
     assert me_zero.update_calls == 1
 
 
@@ -216,7 +218,7 @@ def test_boundary_z_equals_reach():
     """Vertices at |z - s.z| == reach must produce identical zero displacement."""
     s = variation.Scratch(z=10.0, theta=0.0, angle=0.3, length=2.0, width=0.2, depth=0.05, bend=0.1)
     reach = s.length / 2 + s.width + abs(s.bend)
-    zs = np.array([s.z - reach, s.z - reach + 1e-12, s.z, s.z + reach - 1e-12, s.z + reach])
+    zs = np.array([s.z - reach, s.z - reach + 1e-5, s.z, s.z + reach - 1e-5, s.z + reach])
     co = np.column_stack([np.full_like(zs, 5.0), np.zeros_like(zs), zs])
     nor = np.column_stack([np.ones_like(zs), np.zeros_like(zs), np.zeros_like(zs)])
 
@@ -225,7 +227,7 @@ def test_boundary_z_equals_reach():
     _scratch_lines_linear(me_ref, [s])
     scratch_lines(me_opt, [s])
 
-    np.testing.assert_array_equal(me_opt.co_mm, me_ref.co_mm)
+    np.testing.assert_allclose(me_opt.co_mm, me_ref.co_mm, rtol=0.0, atol=1e-15)
 
 
 def test_indexed_matches_linear_on_realized_308_fired_case():
@@ -273,8 +275,8 @@ def test_indexed_matches_linear_on_realized_308_fired_case():
 def test_theta_seam_wrap_around():
     """Verify exact equivalence for scratches crossing both 0/2*pi and +-pi seams."""
     co, nor = _synthetic_cylinder_mesh(z_rings=40, segs=96, r_out=4.5, r_in=3.8, length=16.0, shuffle_seed=7)
-    # Add vertices directly on and infinitesimally below the 0 / 2*pi and +-pi seams
-    seam_thetas = np.array([0.0, -1e-17, -1e-12, 1e-12, math.pi, -math.pi + 1e-12, math.pi - 1e-12])
+    # Add vertices directly on and just below/above the 0 / 2*pi and +-pi seams (resolvable in float32)
+    seam_thetas = np.array([0.0, -1e-6, -1e-5, 1e-5, math.pi, -math.pi + 1e-5, math.pi - 1e-5])
     seam_zs = np.linspace(2.0, 14.0, len(seam_thetas))
     seam_cs, seam_sn = np.cos(seam_thetas), np.sin(seam_thetas)
     co_extra = np.column_stack([4.5 * seam_cs, 4.5 * seam_sn, seam_zs])
@@ -300,7 +302,7 @@ def test_theta_seam_wrap_around():
     _scratch_lines_linear(me_ref, scratches)
     scratch_lines(me_opt, scratches)
 
-    np.testing.assert_array_equal(me_opt.co_mm, me_ref.co_mm)
+    np.testing.assert_allclose(me_opt.co_mm, me_ref.co_mm, rtol=0.0, atol=1e-15)
     assert np.any(me_opt.co_mm != co)
 
 
@@ -335,7 +337,7 @@ def test_small_and_zero_radius_tapered_tip():
     _scratch_lines_linear(me_ref, scratches)
     scratch_lines(me_opt, scratches)
 
-    np.testing.assert_array_equal(me_opt.co_mm, me_ref.co_mm)
+    np.testing.assert_allclose(me_opt.co_mm, me_ref.co_mm, rtol=0.0, atol=1e-15)
     assert np.any(me_opt.co_mm != co)
 
 
@@ -370,7 +372,7 @@ def test_dense_overlapping_scratches_and_nonpositive_params():
     _scratch_lines_linear(me_ref, scratches)
     scratch_lines(me_opt, scratches + extra_skipped)
 
-    np.testing.assert_array_equal(me_opt.co_mm, me_ref.co_mm)
+    np.testing.assert_allclose(me_opt.co_mm, me_ref.co_mm, rtol=0.0, atol=1e-15)
     assert np.any(me_opt.co_mm != co)
 
 
@@ -392,7 +394,7 @@ def test_single_z_planar_ring():
     _scratch_lines_linear(me_ref, scratches)
     scratch_lines(me_opt, scratches)
 
-    np.testing.assert_array_equal(me_opt.co_mm, me_ref.co_mm)
+    np.testing.assert_allclose(me_opt.co_mm, me_ref.co_mm, rtol=0.0, atol=1e-15)
     assert np.any(me_opt.co_mm != co)
 
 

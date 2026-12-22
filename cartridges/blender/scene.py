@@ -415,11 +415,14 @@ def _aim(ob, target):
 # ---------------------------------------------------------------- checks
 
 
-def _rz(me):
-    co = np.empty(len(me.vertices) * 3)
-    me.vertices.foreach_get("co", co)
-    co = co.reshape(-1, 3) / MM
-    return np.hypot(co[:, 0], co[:, 1]), co[:, 2]
+def _verts_co_f32(me, buf: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    n = len(me.vertices)
+    need = n * 3
+    if buf is None or buf.size < need:
+        buf = np.empty(need, dtype=np.float32)
+    view = buf[:need]
+    me.vertices.foreach_get("co", view)
+    return view.reshape(n, 3), buf
 
 
 def dimension_report(carts, stats) -> str:
@@ -428,32 +431,40 @@ def dimension_report(carts, stats) -> str:
         "| Cartridge | Copies | Case length (band) | Rim dia (band) | Overall length (SAAMI) | Bullet dia (band) | Out of band | Headstamp |",
         "|---|---|---|---|---|---|---|---|",
     ]
+    by_key: dict[str, list] = {}
+    for c2, cp, root in stats.get("copies", []):
+        if cp.kind != "fired":  # fired brass has grown to the chamber
+            by_key.setdefault(c2.key, []).append((cp, root))
+
+    co_buf: np.ndarray | None = None
     total_bad = 0
     for cart in carts:
         k = cart.case
         lens, rims, oals, bdias = [], [], [], []
         bad = 0
         n = 0
-        for c2, cp, root in stats.get("copies", []):
-            if c2.key != cart.key or cp.kind == "fired":  # fired brass has grown to the chamber
-                continue
+        for cp, root in by_key.get(cart.key, ()):
             n += 1
             parts = {ob.name.rsplit(".", 1)[1]: ob for ob in root.children}
             if "case" in parts:
-                r, z = _rz(parts["case"].data)
-                length = float(z.max())
-                rim = 2 * float(r[z < cp.case.rim_thickness].max())
+                co, co_buf = _verts_co_f32(parts["case"].data, co_buf)
+                z = co[:, 2]
+                length = float(z.max()) / MM
+                rim_xy = co[z < np.float32(cp.case.rim_thickness * MM), :2]
+                rim_x, rim_y = rim_xy[:, 0], rim_xy[:, 1]
+                rim = 2.0 * math.sqrt(float((rim_x * rim_x + rim_y * rim_y).max())) / MM
                 lens.append(length)
                 rims.append(rim)
                 bad += not (k.length - cart.tol("length_tol") - 1e-3 <= length <= k.length + 1e-3)
                 bad += not (k.rim_dia - cart.tol("rim_dia_tol") - 1e-3 <= rim <= k.rim_dia + 1e-3)
             if "bullet" in parts:
-                r, z = _rz(parts["bullet"].data)
-                bdia = 2 * float(r.max())
+                co, co_buf = _verts_co_f32(parts["bullet"].data, co_buf)
+                x, y = co[:, 0], co[:, 1]
+                bdia = 2.0 * math.sqrt(float((x * x + y * y).max())) / MM
                 bdias.append(bdia)
                 bad += not (cart.bullet.dia - cart.bullet.dia_tol - 1e-3 <= bdia <= cart.bullet.dia + 1e-3)
                 if cp.kind == "loaded":
-                    oal = parts["bullet"].location.z / MM + float(z.max())
+                    oal = parts["bullet"].location.z / MM + float(co[:, 2].max()) / MM
                     oals.append(oal)
                     bad += not (cart.oal_min - 1e-3 <= oal <= cart.oal_max + 1e-3)
         total_bad += bad

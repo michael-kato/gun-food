@@ -99,18 +99,18 @@ class StubMesh:
 
     def __init__(self, name: str = "stub", co_m: np.ndarray | None = None, normals: np.ndarray | None = None):
         self.name = name
-        self.vertices = _StubCollection(width=3, dtype=np.float64)
-        self.vertex_normals = _StubCollection(width=3, dtype=np.float64)
-        self.loops = _StubCollection(width=1, dtype=np.uint32)
-        self.polygons = _StubCollection(width=1, dtype=np.uint32)
+        self.vertices = _StubCollection(width=3, dtype=np.float32)
+        self.vertex_normals = _StubCollection(width=3, dtype=np.float32)
+        self.loops = _StubCollection(width=1, dtype=np.int32)
+        self.polygons = _StubCollection(width=1, dtype=np.int32)
         self.materials: list = []
         self.update_calls: list[dict] = []
         self.shade_smooth_calls = 0
         self.sharp_angles: list[float] = []
         if co_m is not None:
-            self.vertices._data = np.asarray(co_m, dtype=np.float64).reshape(-1, 3).copy()
+            self.vertices._data = np.asarray(co_m, dtype=np.float32).reshape(-1, 3).copy()
         if normals is not None:
-            self.vertex_normals._data = np.asarray(normals, dtype=np.float64).reshape(-1, 3).copy()
+            self.vertex_normals._data = np.asarray(normals, dtype=np.float32).reshape(-1, 3).copy()
 
     def update(self, calc_edges: bool = False) -> None:
         self.update_calls.append({"calc_edges": calc_edges})
@@ -469,9 +469,9 @@ def test_deform_surface_equivalence_all_9_cartridges():
                 mesh_mod.scratch_lines(me_seq, cp.case_scratches)
                 mesh_mod.deform_surface(me_comb, cp.case_flats, cp.case_scratches)
 
-                seq_diff_mm = float(np.max(np.abs(me_comb.co_m - me_seq.co_m))) / MM
+                seq_diff_mm = float(np.max(np.abs(me_comb.co_m.astype(np.float64) - me_seq.co_m.astype(np.float64)))) / MM
                 max_seq_diff_mm = max(max_seq_diff_mm, seq_diff_mm)
-                assert seq_diff_mm <= 1e-11, f"{cart.key}.{kind}.0.case: seq diff {seq_diff_mm:.3e} mm"
+                assert seq_diff_mm <= 1e-5, f"{cart.key}.{kind}.0.case: seq diff {seq_diff_mm:.3e} mm"
 
                 # Also verify displacement difference against recomputed post-flat vertex normals
                 me_recomp = me_base.clone()
@@ -496,9 +496,9 @@ def test_deform_surface_equivalence_all_9_cartridges():
                 mesh_mod.scratch_lines(me_seq, cp.bullet_scratches)
                 mesh_mod.deform_surface(me_comb, cp.bullet_flats, cp.bullet_scratches)
 
-                seq_diff_mm = float(np.max(np.abs(me_comb.co_m - me_seq.co_m))) / MM
+                seq_diff_mm = float(np.max(np.abs(me_comb.co_m.astype(np.float64) - me_seq.co_m.astype(np.float64)))) / MM
                 max_seq_diff_mm = max(max_seq_diff_mm, seq_diff_mm)
-                assert seq_diff_mm <= 1e-11, f"{cart.key}.{kind}.0.bullet: seq diff {seq_diff_mm:.3e} mm"
+                assert seq_diff_mm <= 1e-5, f"{cart.key}.{kind}.0.bullet: seq diff {seq_diff_mm:.3e} mm"
 
                 me_recomp = me_base.clone()
                 mesh_mod.press_flats(me_recomp, cp.bullet_flats)
@@ -514,6 +514,107 @@ def test_deform_surface_equivalence_all_9_cartridges():
                 tested_meshes += 1
 
     assert tested_meshes >= 18, f"expected at least 18 tested meshes across 9 cartridges, got {tested_meshes}"
+
+
+def test_deform_surface_pole_outward_and_uint16_stable_sort_dispatch():
+    """Verify r == 0.0 pole outward parity and uint16 stable radix sort dispatch in both CSR builders."""
+    # Pole vertices at r == 0.0: atan2(0.0, 0.0) == 0.0 => cos=1, sin=0 => outward iff nor_x > 0.2
+    segs = 32
+    th = np.linspace(0.0, 2.0 * math.pi, segs, endpoint=False)
+    cs, sn = np.cos(th), np.sin(th)
+    co_ring = np.column_stack([3.0 * cs, 3.0 * sn, np.full(segs, 5.0)])
+    nor_ring = np.column_stack([cs, sn, np.zeros(segs)])
+    co_poles = np.array([
+        [0.0, 0.0, 5.0],  # nor_x = 0.5 > 0.2 -> outward
+        [0.0, 0.0, 5.0],  # nor_x = 0.2 <= 0.2 -> NOT outward
+        [0.0, 0.0, 5.0],  # nor_x = -0.5 <= 0.2 -> NOT outward
+        [0.0, 0.0, 5.0],  # nor_x = 0.0, nor_y = 0.5 -> NOT outward (cos(0)=1, sin(0)=0)
+    ], dtype=np.float64)
+    nor_poles = np.array([
+        [0.5, 0.0, math.sqrt(0.75)],
+        [0.2, 0.0, math.sqrt(0.96)],
+        [-0.5, 0.0, math.sqrt(0.75)],
+        [0.0, 0.5, math.sqrt(0.75)],
+    ], dtype=np.float64)
+    co = np.vstack([co_ring, co_poles])
+    nor = np.vstack([nor_ring, nor_poles])
+    scratches = [
+        variation.Scratch(z=5.0, theta=0.0, angle=0.0, length=2.0, width=0.5, depth=0.05, bend=0.0),
+    ]
+    me = StubMesh("poles", co * MM, nor)
+    mesh_mod.deform_surface(me, (), scratches)
+    co_after = me.co_m / MM
+    # Only pole 0 (nor_x == 0.5 > 0.2) should move; poles 1, 2, 3 must remain unchanged.
+    assert np.linalg.norm(co_after[segs + 0] - co_poles[0]) > 1e-3, "outward pole (r==0, nor_x>0.2) must move"
+    for p_i in (1, 2, 3):
+        np.testing.assert_array_equal(co_after[segs + p_i], co_poles[p_i])
+
+    # Verify uint16 + kind="stable" dispatch in both combined and scratches-only CSR grid builders
+    cart = next(c for c in CARTS if c.key == "308")
+    cp = variation.realize(cart, variation.copy_seed(1, "308", "fired", 3), "fired")
+    me_base, _ = _build_case_stub(cp)
+
+    real_np = mesh_mod.np
+    sort_calls: list[tuple[np.dtype, str | None]] = []
+
+    class _SortDtypeSpy:
+        def __getattr__(self, name):
+            return getattr(real_np, name)
+
+        def argsort(self, a, *args, **kwargs):
+            arr = real_np.asarray(a)
+            sort_calls.append((arr.dtype, kwargs.get("kind")))
+            return real_np.argsort(a, *args, **kwargs)
+
+    mesh_mod.np = _SortDtypeSpy()
+    try:
+        mesh_mod.deform_surface(me_base.clone(), cp.case_flats, cp.case_scratches)
+        mesh_mod.deform_surface(me_base.clone(), (), cp.case_scratches)
+    finally:
+        mesh_mod.np = real_np
+
+    assert sort_calls == [(np.dtype(np.uint16), "stable"), (np.dtype(np.uint16), "stable")], (
+        f"expected uint16 stable sort in both CSR builders, got {sort_calls}"
+    )
+
+
+def test_deform_surface_exact_slack_across_overlapping_waves():
+    """Verify exact slack tracking when overlapping waves displace vertices multiple times before scratches."""
+    segs = 64
+    zs = np.linspace(0.0, 14.0, 70)
+    th = np.linspace(0.0, 2.0 * math.pi, segs, endpoint=False)
+    zz, tt = np.meshgrid(zs, th, indexing="ij")
+    zz, tt = zz.ravel(), tt.ravel()
+    cs, sn = np.cos(tt), np.sin(tt)
+    co = np.column_stack([5.0 * cs, 5.0 * sn, zz])
+    nor = np.column_stack([cs, sn, np.zeros_like(cs)])
+
+    wobble = ((2, 0.12, 0.4), (3, 0.08, 1.1), (5, 0.05, 2.3))
+    flats = [
+        # Wave 0: two disjoint flats at z=4 and z=10
+        variation.Flat(z=4.0, theta=0.0, radius=1.8, strength=1.0, aspect=1.2, orient=0.3, wobble=wobble, cup=0.2, tilt=0.25, tilt_dir=0.0, max_depth=0.35),
+        variation.Flat(z=10.0, theta=2.2, radius=1.8, strength=1.0, aspect=1.1, orient=0.7, wobble=wobble, cup=0.15, tilt=-0.2, tilt_dir=1.0, max_depth=0.35),
+        # Wave 1: overlaps both wave-0 flats (same and opposing tilts)
+        variation.Flat(z=4.2, theta=0.08, radius=1.9, strength=0.95, aspect=1.15, orient=1.1, wobble=wobble, cup=0.25, tilt=-0.25, tilt_dir=0.5, max_depth=0.35),
+        variation.Flat(z=9.8, theta=2.25, radius=1.9, strength=0.95, aspect=1.25, orient=0.2, wobble=wobble, cup=0.2, tilt=0.22, tilt_dir=1.5, max_depth=0.35),
+        # Wave 2: third overlapping layer pushing vertices even further
+        variation.Flat(z=4.1, theta=-0.05, radius=1.6, strength=1.0, aspect=1.0, orient=0.0, wobble=wobble, cup=0.1, tilt=0.18, tilt_dir=0.2, max_depth=0.30),
+        variation.Flat(z=10.1, theta=2.15, radius=1.6, strength=1.0, aspect=1.0, orient=0.5, wobble=wobble, cup=0.1, tilt=-0.18, tilt_dir=1.2, max_depth=0.30),
+    ]
+    scratches = [
+        variation.Scratch(z=4.1, theta=0.02, angle=0.4, length=3.5, width=0.25, depth=0.04, bend=0.12),
+        variation.Scratch(z=10.0, theta=2.2, angle=1.1, length=3.5, width=0.25, depth=0.04, bend=-0.1),
+    ]
+
+    me_seq = StubMesh("overlap_seq", co * MM, nor)
+    me_comb = StubMesh("overlap_comb", co * MM, nor)
+    mesh_mod.press_flats(me_seq, flats)
+    mesh_mod.scratch_lines(me_seq, scratches)
+    mesh_mod.deform_surface(me_comb, flats, scratches)
+
+    diff_mm = float(np.max(np.abs(me_comb.co_m - me_seq.co_m))) / MM
+    assert diff_mm <= 1e-11, f"overlapping waves + scratches diff {diff_mm:.3e} mm > 1e-11 mm"
+    assert float(np.max(np.abs(me_comb.co_m / MM - co))) > 1e-2
 
 
 # ---------------------------------------------------------------- catalog benchmark

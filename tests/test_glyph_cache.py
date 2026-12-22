@@ -225,11 +225,157 @@ def test_reset_scene_safety():
     check(extra_converts == 0, f"cache survives reset_scene with 0 reconversions (got {extra_converts})")
 
 
+def _raw_signed_volume(me) -> float:
+    """Signed volume directly from mesh winding without recalc_face_normals."""
+    import bmesh
+
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(me)
+        return bm.calc_volume(signed=True)
+    finally:
+        bm.free()
+
+
+def test_vectorized_layer_no_bmesh_and_no_temp_shapes():
+    import bmesh
+
+    # 1. Warm the glyph cache across all cartridges and makers.
+    makers = specs.default_makers()
+    cases = []
+    for cart in specs.load_all():
+        for maker in makers.for_cartridge(cart):
+            cp = variation.realize(cart, variation.copy_seed(0, cart.key, maker), "case", maker=maker)
+            cases.append((cart, maker, cp))
+            tools, _ = mesh.headstamp_tools(cart, cp, random.Random(cp.headstamp_seed))
+            for t, _ in tools:
+                bpy.data.meshes.remove(t)
+
+    # 2. With warm cache, headstamp_tools / _layer must make 0 bmesh.new calls and 0 temporary _shape datablocks.
+    bmesh_new_calls = 0
+    created_mesh_names: list[str] = []
+
+    orig_bmesh = mesh.bmesh
+    orig_bpy = mesh.bpy
+
+    class _BmeshCounter:
+        def new(self, *a, **kw):
+            nonlocal bmesh_new_calls
+            bmesh_new_calls += 1
+            return orig_bmesh.new(*a, **kw)
+
+        def __getattr__(self, name):
+            return getattr(orig_bmesh, name)
+
+    class _MeshesTracker:
+        def __init__(self, real):
+            self._real = real
+
+        def new(self, name):
+            created_mesh_names.append(name)
+            return self._real.new(name)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    class _DataTracker:
+        def __init__(self, real):
+            self._real = real
+
+        @property
+        def meshes(self):
+            return _MeshesTracker(self._real.meshes)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    class _BpyTracker:
+        def __init__(self, real):
+            self._real = real
+
+        @property
+        def data(self):
+            return _DataTracker(self._real.data)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    bad_tools = []
+    mesh.bmesh = _BmeshCounter()
+    mesh.bpy = _BpyTracker(orig_bpy)
+    try:
+        for cart, maker, cp in cases:
+            tools, _ = mesh.headstamp_tools(cart, cp, random.Random(cp.headstamp_seed))
+            for tool, _ in tools:
+                # Pause counter while running test assertions (_is_manifold/crossings use bmesh.new).
+                mesh.bmesh = orig_bmesh
+                ok = mesh._is_manifold(tool) and mesh.crossings(tool) == 0 and _raw_signed_volume(tool) > 0.0
+                mesh.bmesh = _BmeshCounter()
+                if not ok:
+                    bad_tools.append(f"{cart.key}/{maker}/{tool.name}")
+                orig_bpy.data.meshes.remove(tool)
+
+        # Empty layer and thinned-away shapes return empty meshes cleanly without bmesh.new.
+        me_empty = mesh._layer([], 1.2, 0.3, 0.0, 0.15, "_empty_layer")
+        check(len(me_empty.vertices) == 0 and len(me_empty.polygons) == 0, "empty placed returns empty mesh")
+        orig_bpy.data.meshes.remove(me_empty)
+
+        thinned = [
+            (("disc", 0.05), Matrix.Identity(4), 0.0),
+            (("annulus", 0.10, 0.14), Matrix.Identity(4), 0.0),
+            (("plus", 0.05, 0.02), Matrix.Identity(4), 0.0),
+        ]
+        me_thinned = mesh._layer(thinned, 1.2, 0.3, -0.04, 0.15, "_thinned_layer")
+        check(len(me_thinned.vertices) == 0 and len(me_thinned.polygons) == 0, "all-thinned layer returns empty mesh")
+        orig_bpy.data.meshes.remove(me_thinned)
+
+        # Direct _glyph and _shape_mesh use _mesh_from_arrays with 0 bmesh.new calls.
+        for label, m in [
+            ("glyph", mesh._glyph("A", 1.2, 0.3, 0.0)),
+            ("annulus", mesh._shape_mesh(("annulus", 0.40, 0.55), 1.0, 0.3, 0.0)),
+            ("disc", mesh._shape_mesh(("disc", 0.16), 1.0, 0.3, 0.0)),
+            ("plus", mesh._shape_mesh(("plus", 0.27, 0.075), 1.0, 0.3, 0.0)),
+        ]:
+            mesh.bmesh = orig_bmesh
+            ok_s = m is not None and mesh._is_manifold(m) and mesh.crossings(m) == 0 and _raw_signed_volume(m) > 0.0
+            mesh.bmesh = _BmeshCounter()
+            check(ok_s, f"direct {label} is manifold, 0 crossings, outward winding")
+            if m is not None:
+                orig_bpy.data.meshes.remove(m)
+
+        # Negative-determinant custom transform preserves outward normals (positive signed volume).
+        mirror_x = Matrix.Diagonal((-1.0, 1.0, 1.0, 1.0))
+        mirrored_placed = [
+            ("A", Matrix.Translation((-2.0, 0.0, 0.0)) @ mirror_x, 0.0),
+            (("annulus", 0.40, 0.55), Matrix.Translation((0.0, 0.0, 0.0)) @ mirror_x, 0.0),
+            (("disc", 0.16), Matrix.Translation((2.0, 0.0, 0.0)) @ mirror_x, 0.0),
+            (("plus", 0.27, 0.075), Matrix.Translation((4.0, 0.0, 0.0)) @ mirror_x, 0.0),
+        ]
+        me_mir = mesh._layer(mirrored_placed, 1.2, 0.3, 0.0, 0.15, "_mirrored_layer")
+        mesh.bmesh = orig_bmesh
+        mir_ok = mesh._is_manifold(me_mir) and mesh.crossings(me_mir) == 0 and _raw_signed_volume(me_mir) > 0.0
+        mesh.bmesh = _BmeshCounter()
+        check(mir_ok, "negative-determinant transform in _layer keeps outward winding, manifold, 0 crossings")
+        orig_bpy.data.meshes.remove(me_mir)
+    finally:
+        mesh.bmesh = orig_bmesh
+        mesh.bpy = orig_bpy
+
+    temp_shapes = [n for n in created_mesh_names if n == "_shape"]
+    # Note: 3 direct _shape_mesh calls above legitimately create "_shape" meshes; check headstamp_tools created 0.
+    layer_temp_shapes = [n for n in created_mesh_names[: len(cases) * 2] if n == "_shape"]
+    check(bmesh_new_calls == 0, f"zero bmesh.new calls in vectorized _layer/_glyph/_shape_mesh (got {bmesh_new_calls})")
+    check(len(layer_temp_shapes) == 0, f"zero temporary _shape datablocks in headstamp_tools (got {layer_temp_shapes})")
+    check(len(temp_shapes) == 3, f"only direct _shape_mesh calls created _shape datablocks (got {len(temp_shapes)})")
+    check(not bad_tools, f"all {len(cases)} cartridge/maker tool sets manifold, 0 crossings, positive volume (bad={bad_tools})")
+
+
 def main():
     test_zero_depsgraph_and_no_orphans()
     test_cache_hits_under_depth_jitter()
     test_offset_validation_and_fallback()
     test_reset_scene_safety()
+    test_vectorized_layer_no_bmesh_and_no_temp_shapes()
     print(f"\n{len(FAILS)} failed" if FAILS else "\nall passed")
     sys.exit(1 if FAILS else 0)
 

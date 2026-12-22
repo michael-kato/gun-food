@@ -96,7 +96,7 @@ def refine(profile, max_len: float, outside_only: bool = False, z_min: float | N
         r2, z2, _ = profile[(i + 1) % n]
         if r < 1e-6 and r2 < 1e-6:
             continue  # along the axis
-        if outside_only and z2 <= z:
+        if outside_only and z2 <= z + 1e-9:
             continue
         if z_min is not None:
             if z <= z_min and z2 <= z_min:
@@ -165,12 +165,27 @@ def case_profile(c: CaseSpec, crimp: Crimp | None = None, seg: int = 5):
     fh = c.flash_hole_dia / 2
     floor = pd + c.web
     hc = min(c.head_chamfer, 0.3 * t)
+    r_in, r_out = rp + 0.15, R - hc
     pts = [
         (fh, pd, 0, m),
         (rp, pd, 0.25, m),
         (rp, 0.15, 0.03, m),
-        (rp + 0.15, 0.0, 0.03, m),  # pocket mouth chamfer
-        (R - hc, 0.0, 0.03, m),  # head-side edge of the rim, just broken
+        (r_in, 0.0, 0.03, m),  # pocket mouth chamfer
+    ]
+    if r_out - r_in > 0.70:
+        pts += [
+            (r_in + 0.15, 0.0, 0, m),
+            (r_in + 0.30, 0.0, 0, m),
+            (r_out - 0.30, 0.0, 0, m),
+            (r_out - 0.15, 0.0, 0, m),
+        ]
+    elif r_out - r_in > 0.35:
+        pts += [
+            (r_in + 0.15, 0.0, 0, m),
+            (r_out - 0.15, 0.0, 0, m),
+        ]
+    pts += [
+        (r_out, 0.0, 0.03, m),  # head-side edge of the rim, just broken
         (R, hc, 0.03, m),
     ]
     if c.rimless:

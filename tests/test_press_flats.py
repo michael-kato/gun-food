@@ -288,7 +288,7 @@ def test_308_fired_3_case_equivalence():
     cart = _catalog_carts()["308"]
     cp = variation.realize(cart, variation.copy_seed(1, "308", "fired", 3), "fired")
     me = _build_case_mesh(cp)
-    assert len(me.vertices) == 107008, f"expected 107008 verts, got {len(me.vertices)}"
+    assert len(me.vertices) == 98560, f"expected 98560 verts, got {len(me.vertices)}"
     assert len(cp.case_flats) == 265, f"expected 265 flats, got {len(cp.case_flats)}"
     _assert_equivalent(me, cp.case_flats, "308.fired.3.case")
 

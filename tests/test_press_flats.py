@@ -642,6 +642,58 @@ def test_float32_storage_parity():
             _assert_equivalent(f32_bme, cp.bullet_flats, f"float32.{key}.{kind}.{idx}.bullet", atol=1e-12)
 
 
+def test_chebyshev_235_wobble_parity_and_zero_dist_center():
+    """Verify Chebyshev (2, 3, 5) fast path matches general trig including dist == 0.0 at flat centers."""
+    pts = []
+    nors = []
+    for z in np.linspace(0.0, 20.0, 81):
+        for k in range(64):
+            t = 2.0 * math.pi * k / 64
+            pts.append((5.0 * math.cos(t), 5.0 * math.sin(t), float(z)))
+            nors.append((math.cos(t), math.sin(t), 0.0))
+    co = np.array(pts, dtype=np.float64) * mesh.MM
+    nor = np.array(nors, dtype=np.float64)
+    me = FakeMesh(co, nor)
+
+    # Disjoint flats aligned to exact grid vertices (so anchor vertex has xr=0, yr=0, dist=0.0)
+    cheb_flats = [
+        _make_flat(z=4.0, theta=0.0, radius=1.2, wobble=((2, 0.18, 0.4), (3, 0.14, 1.3), (5, 0.11, 2.7))),
+        _make_flat(z=10.0, theta=math.pi / 2, radius=1.1, wobble=((2, 0.15, 1.1), (3, 0.12, 0.2), (5, 0.09, 4.5))),
+        _make_flat(z=16.0, theta=math.pi, radius=1.0, wobble=((2, 0.10, 0.8), (5, 0.13, 3.1))),
+    ]
+    # Verify zero RuntimeWarnings (e.g. divide-by-zero at dist == 0.0) and exact parity with baseline
+    with np.errstate(divide="raise", invalid="raise"):
+        _assert_equivalent(me, cheb_flats, "chebyshev_235_zero_dist", atol=1e-12)
+
+    # Verify Chebyshev path avoids np.arctan2 inside Stage 2 wave wobble (only 1 setup arctan2 call)
+    real_np = mesh.np
+    arctan2_calls = 0
+
+    class _Arctan2Counter:
+        def __getattr__(self, name):
+            return getattr(real_np, name)
+
+        def arctan2(self, *args, **kwargs):
+            nonlocal arctan2_calls
+            arctan2_calls += 1
+            return real_np.arctan2(*args, **kwargs)
+
+    mesh.np = _Arctan2Counter()
+    try:
+        mesh.press_flats(me.clone(), cheb_flats)
+    finally:
+        mesh.np = real_np
+    assert arctan2_calls == 1, f"expected only 1 setup arctan2 call for Chebyshev (2,3,5) wave, got {arctan2_calls}"
+
+    # Verify non-(2, 3, 5) harmonics fall back cleanly on prefiltered candidates
+    fallback_flats = [
+        _make_flat(z=4.0, theta=0.0, radius=1.2, wobble=((2, 0.12, 0.4), (4, 0.10, 1.5), (7, 0.08, 2.1))),
+        _make_flat(z=12.0, theta=2.0, radius=1.2, wobble=((1, 0.09, 0.2), (3, 0.11, 1.0))),
+    ]
+    with np.errstate(divide="raise", invalid="raise"):
+        _assert_equivalent(me, fallback_flats, "non_235_general_fallback", atol=1e-12)
+
+
 def run_benchmark() -> None:
     """Measure before-and-after wall-clock runtime on 308.fired.3.case and a multi-copy catalog subset."""
     by_key = _catalog_carts()

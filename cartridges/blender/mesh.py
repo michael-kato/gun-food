@@ -336,7 +336,8 @@ def _run_scratches_on_csr(
             x = (dz_m * ca_m + dt_m * sa_m) / hl_m  # -1..1 along
             one_m_x2 = 1.0 - x * x
             across = (dt_m * ca_m - dz_m * sa_m) - b_m * one_m_x2
-            groove = (np.maximum(0.0, 1.0 - np.abs(across) / w_m) ** 1.5) * np.sqrt(np.maximum(0.0, one_m_x2))
+            g = np.maximum(0.0, 1.0 - np.abs(across) / w_m)
+            groove = g * np.sqrt(g) * np.sqrt(np.maximum(0.0, one_m_x2))
             pos = groove > 0.0
             if pos.any():
                 np.maximum.at(disp_out, v_m[pos], d_m[pos] * groove[pos])
@@ -454,7 +455,7 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
     nor = nor_buf.astype(np.float64).reshape(-1, 3)
     r = np.hypot(co[:, 0], co[:, 1])
     th = np.arctan2(co[:, 1], co[:, 0])
-    outward = nor[:, 0] * np.cos(th) + nor[:, 1] * np.sin(th) > 0.2
+    outward = (nor[:, 0] * co[:, 0] + nor[:, 1] * co[:, 1] > 0.2 * r) | ((r == 0.0) & (nor[:, 0] > 0.2))
 
     two_pi = 2.0 * math.pi
     pi = math.pi
@@ -491,10 +492,15 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
         np.minimum.at(r_min, z_bin, r_raw)
         r_min_list = r_min.tolist()
 
+        n_cells = nz * n_th
         cell = z_bin * n_th + th_bin
-        cell_order = np.argsort(cell)
-        counts = np.bincount(cell, minlength=nz * n_th)
-        offsets = np.empty(nz * n_th + 1, dtype=np.intp)
+        if n_cells <= 65536:
+            cell = cell.astype(np.uint16, copy=False)
+            cell_order = np.argsort(cell, kind="stable")
+        else:
+            cell_order = np.argsort(cell)
+        counts = np.bincount(cell, minlength=n_cells)
+        offsets = np.empty(n_cells + 1, dtype=np.intp)
         offsets[0] = 0
         np.cumsum(counts, out=offsets[1:])
         offsets_list = offsets.tolist()
@@ -545,7 +551,11 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
 
     n_cells = nz * n_th
     cell = z_bin * n_th + th_bin
-    order = np.argsort(cell)
+    if n_cells <= 65536:
+        cell = cell.astype(np.uint16, copy=False)
+        order = np.argsort(cell, kind="stable")
+    else:
+        order = np.argsort(cell)
     counts = np.bincount(cell, minlength=n_cells)
     offsets = np.empty(n_cells + 1, dtype=np.intp)
     offsets[0] = 0
@@ -656,8 +666,7 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
             waves[min_w][1].append(f)
             wave_boxes[min_w].append((fz_lo, fz_hi, f_th, f_dth))
 
-    track_moved = bool(scratches) and bool(n_out)
-    moved = np.zeros(n, dtype=bool) if track_moved else None
+    moved = np.zeros(n, dtype=bool)
     wave_owner = np.empty(n, dtype=np.int32)
     z_slack = 0.0
     xy_slack = 0.0
@@ -990,38 +999,71 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
         co_, so_ = math.cos(f.orient), math.sin(f.orient)
         xr = x * co_ + y * so_
         yr = (y * co_ - x * so_) * f.aspect
-        psi = np.arctan2(yr, xr)
-        outline = 1.0 + sum(ha * np.cos(hk * psi + hph) for hk, ha, hph in f.wobble)
-        s = np.hypot(xr, yr) / f.radius / np.maximum(outline, 0.4)
-        inside = s < 1.0
-        if not inside.any():
-            return
-        vm_in = vm[inside]
-        along_in = along[inside]
-        s_in = s[inside]
+        dist = np.hypot(xr, yr)
+        if not f.wobble:
+            s = dist / f.radius
+            inside = s < 1.0
+            if not inside.any():
+                return
+            vm_in = vm[inside]
+            along_in = along[inside]
+            s_in = s[inside]
+        else:
+            max_outline = max(0.4, 1.0 + sum(abs(ha) for _, ha, _ in f.wobble)) * (1.0 + 1e-12)
+            cand = dist < f.radius * max_outline
+            if not cand.any():
+                return
+            xr_c = xr[cand]
+            yr_c = yr[cand]
+            dist_c = dist[cand]
+            psi = np.arctan2(yr_c, xr_c)
+            outline = 1.0 + sum(ha * np.cos(hk * psi + hph) for hk, ha, hph in f.wobble)
+            s_c = dist_c / f.radius / np.maximum(outline, 0.4)
+            inside = s_c < 1.0
+            if not inside.any():
+                return
+            vm_in = vm[cand][inside]
+            along_in = along[cand][inside]
+            s_in = s_c[inside]
         cap_f = min(f.max_depth, FLAT_DEPTH * f.radius) / max(f.strength, 1e-3)
         h_in = np.maximum(along_in - max(float(along_in.min()), -cap_f), 0.0)
         dish = f.cup * float(h_in.max()) * (1.0 - s_in * s_in)
         u = np.minimum((1.0 - s_in) / 0.35, 1.0)
         disp = f.strength * (h_in + dish) * u * u * (3.0 - 2.0 * u)
 
-        co_x[vm_in] -= disp * nrmx
-        co_y[vm_in] -= disp * nrmy
-        co_z[vm_in] -= disp * nrmz
+        dx_step = disp * nrmx
+        dy_step = disp * nrmy
+        dz_step = disp * nrmz
+        co_x[vm_in] -= dx_step
+        co_y[vm_in] -= dy_step
+        co_z[vm_in] -= dz_step
 
-        orig_in = order[vm_in]
-        ddx = co_x[vm_in] - co[orig_in, 0]
-        ddy = co_y[vm_in] - co[orig_in, 1]
-        ddz = co_z[vm_in] - co[orig_in, 2]
-        dxy_sq = float((ddx * ddx + ddy * ddy).max())
+        already = moved[vm_in]
+        if already.any():
+            vm_old = vm_in[already]
+            orig_old = order[vm_old]
+            ddx = co_x[vm_old] - co[orig_old, 0]
+            ddy = co_y[vm_old] - co[orig_old, 1]
+            ddz = co_z[vm_old] - co[orig_old, 2]
+            dxy_sq = float((ddx * ddx + ddy * ddy).max())
+            dz_max = float(np.abs(ddz).max())
+            if not already.all():
+                fresh = ~already
+                dxy_sq_new = float((dx_step[fresh] * dx_step[fresh] + dy_step[fresh] * dy_step[fresh]).max())
+                if dxy_sq_new > dxy_sq:
+                    dxy_sq = dxy_sq_new
+                dz_max_new = float(np.abs(dz_step[fresh]).max())
+                if dz_max_new > dz_max:
+                    dz_max = dz_max_new
+        else:
+            dxy_sq = float((dx_step * dx_step + dy_step * dy_step).max())
+            dz_max = float(np.abs(dz_step).max())
         if dxy_sq > xy_slack_sq:
             xy_slack_sq = dxy_sq
             xy_slack = math.sqrt(dxy_sq)
-        dz_max = float(np.abs(ddz).max())
         if dz_max > z_slack:
             z_slack = dz_max
-        if track_moved:
-            moved[vm_in] = True
+        moved[vm_in] = True
 
     def _apply_wave(is_tip: bool, wave: list) -> None:
         nonlocal z_slack, xy_slack, xy_slack_sq
@@ -1139,14 +1181,25 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
         cap = np.empty(w_len, dtype=np.float64)
 
         max_h = 0
+        use_cheb235 = True
         for f in wave:
             nh = len(f.wobble)
             if nh > max_h:
                 max_h = nh
+            if use_cheb235:
+                for hk, _, _ in f.wobble:
+                    if hk != 2 and hk != 3 and hk != 5:
+                        use_cheb235 = False
+                        break
         if max_h:
-            wk = np.zeros((w_len, max_h), dtype=np.float64)
-            wa = np.zeros((w_len, max_h), dtype=np.float64)
-            wph = np.zeros((w_len, max_h), dtype=np.float64)
+            max_rad = np.empty(w_len, dtype=np.float64)
+            if use_cheb235:
+                wc = np.zeros((6, w_len), dtype=np.float64)
+                wc2, ws2, wc3, ws3, wc5, ws5 = wc[0], wc[1], wc[2], wc[3], wc[4], wc[5]
+            else:
+                wk = np.zeros((w_len, max_h), dtype=np.float64)
+                wa = np.zeros((w_len, max_h), dtype=np.float64)
+                wph = np.zeros((w_len, max_h), dtype=np.float64)
 
         b_starts: list[int] = []
         b_lengths: list[int] = []
@@ -1168,10 +1221,29 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
             strength[j] = f.strength
             cup[j] = f.cup
             cap[j] = min(f.max_depth, FLAT_DEPTH * f.radius) / max(f.strength, 1e-3)
-            for h_i, (hk, ha, hph) in enumerate(f.wobble):
-                wk[j, h_i] = hk
-                wa[j, h_i] = ha
-                wph[j, h_i] = hph
+            if max_h:
+                sum_abs_ha = 0.0
+                if use_cheb235:
+                    for hk, ha, hph in f.wobble:
+                        sum_abs_ha += abs(ha)
+                        c_ph = ha * math.cos(hph)
+                        s_ph = ha * math.sin(hph)
+                        if hk == 2:
+                            wc2[j] += c_ph
+                            ws2[j] += s_ph
+                        elif hk == 3:
+                            wc3[j] += c_ph
+                            ws3[j] += s_ph
+                        else:
+                            wc5[j] += c_ph
+                            ws5[j] += s_ph
+                else:
+                    for h_i, (hk, ha, hph) in enumerate(f.wobble):
+                        sum_abs_ha += abs(ha)
+                        wk[j, h_i] = hk
+                        wa[j, h_i] = ha
+                        wph[j, h_i] = hph
+                max_rad[j] = f.radius * max(0.4, 1.0 + sum_abs_ha) * (1.0 + 1e-12)
 
             half_z = r_bound + z_slack + 1e-6
             z_lo = cz - half_z
@@ -1274,23 +1346,64 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
         so_m = sin_o[fm]
         xr = x * co_m + y * so_m
         yr = (y * co_m - x * so_m) * aspect[fm]
-        psi = np.arctan2(yr, xr)
+        dist = np.hypot(xr, yr)
         if max_h == 0:
-            outline = 1.0
+            s = dist / radius[fm]
+            inside = s < 1.0
+            if not inside.any():
+                return
+            vm_in = vm[inside]
+            fm_in = fm[inside]
+            along_in = along[inside]
+            s_in = s[inside]
         else:
-            w_sum = wa[fm, 0] * np.cos(wk[fm, 0] * psi + wph[fm, 0])
-            for h_i in range(1, max_h):
-                w_sum += wa[fm, h_i] * np.cos(wk[fm, h_i] * psi + wph[fm, h_i])
-            outline = 1.0 + w_sum
-        s = np.hypot(xr, yr) / radius[fm] / np.maximum(outline, 0.4)
-        inside = s < 1.0
-        if not inside.any():
-            return
-
-        vm_in = vm[inside]
-        fm_in = fm[inside]
-        along_in = along[inside]
-        s_in = s[inside]
+            cand = dist < max_rad[fm]
+            if not cand.any():
+                return
+            xr_c = xr[cand]
+            yr_c = yr[cand]
+            dist_c = dist[cand]
+            fm_c = fm[cand]
+            if use_cheb235:
+                zero_d = dist_c == 0.0
+                if zero_d.any():
+                    inv_d = np.zeros_like(dist_c)
+                    nz_d = ~zero_d
+                    inv_d[nz_d] = 1.0 / dist_c[nz_d]
+                    c1 = xr_c * inv_d
+                    s1 = yr_c * inv_d
+                    c1[zero_d] = 1.0
+                    s1[zero_d] = 0.0
+                else:
+                    inv_d = 1.0 / dist_c
+                    c1 = xr_c * inv_d
+                    s1 = yr_c * inv_d
+                c2 = c1 * c1 - s1 * s1
+                s2 = 2.0 * s1 * c1
+                c3 = c2 * c1 - s2 * s1
+                s3 = s2 * c1 + c2 * s1
+                c5 = c2 * c3 - s2 * s3
+                s5 = s2 * c3 + c2 * s3
+                outline = (
+                    1.0
+                    + wc2[fm_c] * c2 - ws2[fm_c] * s2
+                    + wc3[fm_c] * c3 - ws3[fm_c] * s3
+                    + wc5[fm_c] * c5 - ws5[fm_c] * s5
+                )
+            else:
+                psi = np.arctan2(yr_c, xr_c)
+                w_sum = wa[fm_c, 0] * np.cos(wk[fm_c, 0] * psi + wph[fm_c, 0])
+                for h_i in range(1, max_h):
+                    w_sum += wa[fm_c, h_i] * np.cos(wk[fm_c, h_i] * psi + wph[fm_c, h_i])
+                outline = 1.0 + w_sum
+            s_c = dist_c / radius[fm_c] / np.maximum(outline, 0.4)
+            inside = s_c < 1.0
+            if not inside.any():
+                return
+            vm_in = vm[cand][inside]
+            fm_in = fm_c[inside]
+            along_in = along[cand][inside]
+            s_in = s_c[inside]
 
         along_min = np.full(w_len, math.inf, dtype=np.float64)
         np.minimum.at(along_min, fm_in, along_in)
@@ -1302,38 +1415,53 @@ def deform_surface(me: bpy.types.Mesh, flats=(), scratches=()) -> None:
         u = np.minimum((1.0 - s_in) / 0.35, 1.0)
         disp = strength[fm_in] * (h_in + dish) * u * u * (3.0 - 2.0 * u)
 
-        co_x[vm_in] -= disp * nrm_x[fm_in]
-        co_y[vm_in] -= disp * nrm_y[fm_in]
-        co_z[vm_in] -= disp * nrm_z[fm_in]
+        dx_step = disp * nrm_x[fm_in]
+        dy_step = disp * nrm_y[fm_in]
+        dz_step = disp * nrm_z[fm_in]
+        co_x[vm_in] -= dx_step
+        co_y[vm_in] -= dy_step
+        co_z[vm_in] -= dz_step
 
-        orig_in = order[vm_in]
-        ddx = co_x[vm_in] - co[orig_in, 0]
-        ddy = co_y[vm_in] - co[orig_in, 1]
-        ddz = co_z[vm_in] - co[orig_in, 2]
-        dxy_sq = float((ddx * ddx + ddy * ddy).max())
+        already = moved[vm_in]
+        if already.any():
+            vm_old = vm_in[already]
+            orig_old = order[vm_old]
+            ddx = co_x[vm_old] - co[orig_old, 0]
+            ddy = co_y[vm_old] - co[orig_old, 1]
+            ddz = co_z[vm_old] - co[orig_old, 2]
+            dxy_sq = float((ddx * ddx + ddy * ddy).max())
+            dz_max = float(np.abs(ddz).max())
+            if not already.all():
+                fresh = ~already
+                dxy_sq_new = float((dx_step[fresh] * dx_step[fresh] + dy_step[fresh] * dy_step[fresh]).max())
+                if dxy_sq_new > dxy_sq:
+                    dxy_sq = dxy_sq_new
+                dz_max_new = float(np.abs(dz_step[fresh]).max())
+                if dz_max_new > dz_max:
+                    dz_max = dz_max_new
+        else:
+            dxy_sq = float((dx_step * dx_step + dy_step * dy_step).max())
+            dz_max = float(np.abs(dz_step).max())
         if dxy_sq > xy_slack_sq:
             xy_slack_sq = dxy_sq
             xy_slack = math.sqrt(dxy_sq)
-        dz_max = float(np.abs(ddz).max())
         if dz_max > z_slack:
             z_slack = dz_max
-        if track_moved:
-            moved[vm_in] = True
+        moved[vm_in] = True
 
     for is_tip, wave in waves:
         _apply_wave(is_tip, wave)
 
     if scratches and n_out:
-        if track_moved:
-            mo = np.nonzero(moved[out_grid_pos])[0]
-            if mo.size:
-                mg = out_grid_pos[mo]
-                new_r = np.hypot(co_x[mg], co_y[mg])
-                out_r[mo] = new_r
-                out_th[mo] = np.arctan2(co_y[mg], co_x[mg])
-                row_r_min_arr = np.asarray(row_r_min, dtype=np.float64)
-                np.minimum.at(row_r_min_arr, z_bin[out_orig_idx[mo]], new_r)
-                row_r_min = row_r_min_arr.tolist()
+        mo = np.nonzero(moved[out_grid_pos])[0]
+        if mo.size:
+            mg = out_grid_pos[mo]
+            new_r = np.hypot(co_x[mg], co_y[mg])
+            out_r[mo] = new_r
+            out_th[mo] = np.arctan2(co_y[mg], co_x[mg])
+            row_r_min_arr = np.asarray(row_r_min, dtype=np.float64)
+            np.minimum.at(row_r_min_arr, z_bin[out_orig_idx[mo]], new_r)
+            row_r_min = row_r_min_arr.tolist()
         disp_out = _run_scratches_on_csr(
             scratches,
             co_z[out_grid_pos],

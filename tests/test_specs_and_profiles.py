@@ -504,6 +504,159 @@ def test_realize_determinism_and_flats_snapshot():
         assert h.hexdigest()[:16] == expected[cart.key], (cart.key, h.hexdigest()[:16])
 
 
+def test_refine_horizontal_noise_tolerance():
+    # Horizontal segments with trigonometric rounding noise up to 1e-9 mm must not subdivide.
+    noisy_box = [
+        (0.0, 0.0, 0),
+        (1.0, 0.0, 0),
+        (5.0, 1e-15, 0),
+        (5.0, 4.0, 0),
+        (2.0, 4.0 + 1e-15, 0),
+        (0.0, 4.0 + 5e-10, 0),
+    ]
+    ref = profiles.refine(noisy_box, 0.15, outside_only=True)
+    # Only the ascending wall (5.0, 1e-15) -> (5.0, 4.0) should be subdivided.
+    bottom = [p for p in ref if p[1] < 1e-6]
+    top = [p for p in ref if p[1] > 4.0 - 1e-6]
+    assert bottom == [(0.0, 0.0, 0), (1.0, 0.0, 0), (5.0, 1e-15, 0)], bottom
+    assert top == [(5.0, 4.0, 0), (2.0, 4.0 + 1e-15, 0), (0.0, 4.0 + 5e-10, 0)], top
+
+    # Purely horizontal/descending loop (with axis closure) and +1e-15 mm noise adds zero vertices.
+    flat_loop = [
+        (0.0, 0.0, 0),
+        (5.0, 1e-15, 0),
+        (5.0, -2.0, 0),
+        (0.0, -2.0 + 1e-15, 0),
+    ]
+    assert profiles.refine(flat_loop, 0.15, outside_only=True) == flat_loop
+
+    # Genuine ascending segment above the 1e-9 mm tolerance still subdivides.
+    sloped = [(0.0, 0.0, 0), (5.0, 1e-6, 0), (5.0, -2.0, 0), (0.0, -2.0, 0)]
+    ref_sloped = profiles.refine(sloped, 0.5, outside_only=True)
+    assert len(ref_sloped) > len(sloped)
+
+    # Guard-ring branches for wide (> 0.70 mm), narrow (0.35..0.70 mm), and tiny (<= 0.35 mm) head faces.
+    base_case = next(c.case for c in CARTS if not c.case.rimfire)
+    rp = base_case.primer_cup_dia / 2 + 0.02
+    hc = min(base_case.head_chamfer, 0.3 * base_case.rim_thickness)
+    r_in = rp + 0.15
+    for span, expected_guards in ((1.20, 4), (0.50, 2), (0.25, 0)):
+        narrow = replace(base_case, rim_dia=2 * (r_in + span + hc))
+        prof = profiles.case_profile(narrow)
+        _assert_simple_loop(prof, f"guard span={span}")
+        ref_prof = profiles.refine(prof, 0.15, outside_only=True)
+        r_out = narrow.rim_dia / 2 - hc
+        z0_guards = [p for p in ref_prof if abs(p[1]) < 1e-6 and r_in + 0.05 < p[0] < r_out - 0.05]
+        assert len(z0_guards) == expected_guards, (span, len(z0_guards), z0_guards)
+
+
+def _meridian_edge_attr(prof, segs: int = 96, lo: float = 0.08, hi: float = 0.30):
+    """Pure-Python equivalent of mesh.edge_attr along one meridian of a revolved profile."""
+    n = len(prof)
+    # Unit outward face normals in (r, z) for each segment i -> i+1
+    seg_nor = []
+    for i in range(n):
+        r0, z0, _ = prof[i]
+        r1, z1, _ = prof[(i + 1) % n]
+        dr, dz = r1 - r0, z1 - z0
+        ln = math.hypot(dr, dz)
+        seg_nor.append((dz / ln, -dr / ln) if ln > 1e-12 else (0.0, 0.0))
+
+    # Smooth vertex normals in (r, z) (average of adjacent segment normals)
+    vnor = []
+    for i in range(n):
+        n0 = seg_nor[i - 1]
+        n1 = seg_nor[i]
+        nr, nz = n0[0] + n1[0], n0[1] + n1[1]
+        ln = math.hypot(nr, nz)
+        vnor.append((nr / ln, nz / ln) if ln > 1e-12 else (0.0, 0.0))
+
+    dth = 2.0 * math.pi / segs
+    c_th, s_th = math.cos(dth), math.sin(dth)
+    e = []
+    for i in range(n):
+        r, z, _ = prof[i]
+        nr, nz = vnor[i]
+        conv = 0.0
+        # Meridian neighbours (i-1, i+1)
+        for j in ((i - 1) % n, (i + 1) % n):
+            dr, dz = prof[j][0] - r, prof[j][1] - z
+            ln = math.hypot(dr, dz)
+            if ln > 1e-9:
+                c = -(nr * dr + nz * dz) / ln
+                if c > conv:
+                    conv = c
+        # Circumferential neighbours at +/- dth on the same ring
+        if r >= 1e-6:
+            dx, dy = r * (c_th - 1.0), r * s_th
+            ln = math.hypot(dx, dy)
+            if ln > 1e-9:
+                c = -(nr * dx) / ln
+                if c > conv:
+                    conv = c
+        val = max(0.0, min(1.0, (conv - lo) / (hi - lo)))
+        e.append(val)
+
+    # Spread one ring (same formula as cartridges/blender/mesh.py:edge_attr)
+    out = []
+    for i in range(n):
+        r = prof[i][0]
+        if r < 1e-6:
+            acc = e[i] + segs * e[(i - 1) % n] + segs * e[(i + 1) % n]
+            cnt = 1.0 + 2.0 * segs
+        else:
+            # self + 2 circumferential neighbours (same e[i]) + prev + next
+            acc = 3.0 * e[i] + e[(i - 1) % n] + e[(i + 1) % n]
+            cnt = 5.0
+        out.append(max(e[i], acc / cnt))
+    return out
+
+
+def test_centerfire_head_guard_rings_and_no_floor_subdivision():
+    for cart in CARTS:
+        for kind in ("loaded", "case", "fired"):
+            for i in range(7):
+                cp = variation.realize(cart, variation.copy_seed(1, cart.key, kind, i), kind)
+                c = cp.case
+                base = profiles.case_profile(c, cp.crimp)
+                ref = profiles.refine(base, 0.15, outside_only=True)
+                _assert_simple_loop(ref, f"{cart.key} {kind} {i}")
+
+                if c.rimfire:
+                    z0_base = [p for p in base if abs(p[1]) < 1e-6]
+                    z0_ref = [p for p in ref if abs(p[1]) < 1e-6]
+                    assert len(z0_ref) == len(z0_base), (cart.key, kind, i)
+                    continue
+
+                # Zero interior-floor subdivision
+                floor = c.pocket_depth + c.web
+                fl_base = [p for p in base if abs(p[1] - floor) < 1e-6]
+                fl_ref = [p for p in ref if abs(p[1] - floor) < 1e-6]
+                assert len(fl_ref) == len(fl_base), (cart.key, kind, i, len(fl_base), len(fl_ref))
+
+                # Four z = 0 guard rings between chamfer corners, and zero refine subdivision on z = 0
+                rp = c.primer_cup_dia / 2 + 0.02
+                hc = min(c.head_chamfer, 0.3 * c.rim_thickness)
+                r_in, r_out = rp + 0.15, c.rim_dia / 2 - hc
+                z0_base = [p for p in base if abs(p[1]) < 1e-6 and r_in - 0.05 < p[0] < r_out + 0.05]
+                z0_ref = [p for p in ref if abs(p[1]) < 1e-6 and r_in - 0.05 < p[0] < r_out + 0.05]
+                assert len(z0_ref) == len(z0_base) == 6, (cart.key, kind, i, len(z0_base), len(z0_ref))
+
+                expected_guards = (r_in + 0.15, r_in + 0.30, r_out - 0.30, r_out - 0.15)
+                for pt, exp_r in zip(z0_ref[1:5], expected_guards):
+                    assert _close(pt[0], exp_r, 1e-9), (cart.key, pt, exp_r)
+
+                # Exact edge_attr decay across the z = 0 head face: ~0.5231 -> ~0.1046 -> 0.0 <- ~0.1046 <- ~0.5231
+                if i == 0 and kind == "loaded":
+                    edges = _meridian_edge_attr(ref)
+                    z0_idx = [idx for idx, p in enumerate(ref) if abs(p[1]) < 1e-6 and r_in - 0.05 < p[0] < r_out + 0.05]
+                    vals = [edges[idx] for idx in z0_idx]
+                    assert len(vals) == 6, (cart.key, vals)
+                    assert _close(vals[0], 0.5231, 5e-4) and _close(vals[5], 0.5231, 5e-4), (cart.key, vals)
+                    assert _close(vals[1], 0.1046, 5e-4) and _close(vals[4], 0.1046, 5e-4), (cart.key, vals)
+                    assert vals[2] == 0.0 and vals[3] == 0.0, (cart.key, vals)
+
+
 def test_flat_and_scratch_use_slots():
     assert "__slots__" in variation.Flat.__dict__
     assert "__slots__" in variation.Scratch.__dict__

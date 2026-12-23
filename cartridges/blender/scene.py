@@ -498,84 +498,126 @@ def render(path, samples=None):
     bpy.data.images["Render Result"].save_render(filepath=str(path.resolve()))
 
 
+def _clear_detail(coll, keep_meshes=(), extra_meshes=()):
+    """Remove every object in ``coll`` and free its zero-user mesh, light, or camera data."""
+    keep = set(keep_meshes)
+    meshes = list(extra_meshes)
+    lights = []
+    cameras = []
+    for ob in list(coll.objects):
+        data = ob.data
+        if ob.type == "MESH" and data is not None:
+            meshes.append(data)
+        elif ob.type == "LIGHT" and data is not None:
+            lights.append(data)
+        elif ob.type == "CAMERA" and data is not None:
+            cameras.append(data)
+        bpy.data.objects.remove(ob)
+    for store, blocks in (
+        (bpy.data.meshes, meshes),
+        (bpy.data.lights, lights),
+        (bpy.data.cameras, cameras),
+    ):
+        seen = set()
+        for block in blocks:
+            if block in seen or block in keep:
+                continue
+            seen.add(block)
+            try:
+                if block.users == 0 and block.name in store:
+                    store.remove(block)
+            except ReferenceError:
+                pass
+
+
 def render_details(carts, out_dir, seed=1):
     """Side-view lineup and head-on headstamp row, built in a temporary collection."""
     scene = bpy.context.scene
     main = bpy.data.collections["Cartridges"]
+    prev_hide_render = main.hide_render
+    prev_camera = scene.camera
+    prev_res = (scene.render.resolution_x, scene.render.resolution_y)
     main.hide_render = True
     temp = _collection("_detail")
     stats: dict = {}
+    primers: dict = {}
     spacing = 6.0
 
-    x = 0.0
-    for cart in carts:
-        x += cart.max_dia / 2
-        cp = variation.realize(cart, variation.copy_seed(seed, cart.key, "lineup"), "loaded")
-        make_copy(temp, f"_line.{cart.key}", cart, cp, None, (x * MM, 0, 0), 0.0, stats)
-        x += cart.max_dia / 2 + spacing
-    width = x - spacing
-    tallest = max(c.oal_max for c in carts)
-    for ob in temp.objects:
-        if ob.parent is None:
-            ob.location.x -= width / 2 * MM
-    cam = _ortho_cam("_cam_side", (0, -0.5, tallest / 2 * MM), (0, 0, tallest / 2 * MM), max(width, tallest * 2) * 1.08 * MM)
-    scene.camera = cam
-    scene.render.resolution_x, scene.render.resolution_y = 2000, 1000
-    render(out_dir / "lineup.jpg", samples=96)
+    try:
+        with headstamp_scratch_scene():
+            x = 0.0
+            for cart in carts:
+                x += cart.max_dia / 2
+                cp = variation.realize(cart, variation.copy_seed(seed, cart.key, "lineup"), "loaded")
+                make_copy(temp, f"_line.{cart.key}", cart, cp, primers, (x * MM, 0, 0), 0.0, stats)
+                x += cart.max_dia / 2 + spacing
+            width = x - spacing
+            tallest = max(c.oal_max for c in carts)
+            for ob in temp.objects:
+                if ob.parent is None:
+                    ob.location.x -= width / 2 * MM
+            cam = _ortho_cam("_cam_side", (0, -0.5, tallest / 2 * MM), (0, 0, tallest / 2 * MM), max(width, tallest * 2) * 1.08 * MM)
+            scene.camera = cam
+            scene.render.resolution_x, scene.render.resolution_y = 2000, 1000
+            render(out_dir / "lineup.jpg", samples=96)
 
-    for ob in list(temp.objects):
-        bpy.data.objects.remove(ob)
-    x = 0.0
-    for cart in carts:
-        d = max(cart.case.rim_dia, cart.case.base_dia)
-        x += d / 2
-        cp = variation.realize(cart, variation.copy_seed(seed, cart.key, "head"), "case")
-        root = make_copy(temp, f"_head.{cart.key}", cart, cp, None, (x * MM, 0, cp.case.length * MM), 0.0, stats)
-        root.rotation_euler = (math.pi, 0.0, math.pi)  # head up, headstamp upright in the top view
-        x += d / 2 + 3.0
-    width = x - 3.0
-    for ob in temp.objects:
-        if ob.parent is None:
-            ob.location.x -= width / 2 * MM
-    top = max(c.case.length for c in carts)
-    rake = bpy.data.objects.new("_rake", bpy.data.lights.new("_rake", "SUN"))
-    rake.data.energy = 3.0
-    rake.data.angle = math.radians(1.5)
-    rake.rotation_euler = (math.radians(75), 0.0, math.radians(-35))  # low, grazing light shows the stamping
-    temp.objects.link(rake)
-    cam = _ortho_cam("_cam_top", (0, 0, (top + 50) * MM), (0, 0, 0), width * 1.04 * MM)
-    scene.camera = cam
-    scene.render.resolution_x, scene.render.resolution_y = 3000, 360
-    render(out_dir / "headstamps.jpg", samples=96)
+            _clear_detail(temp, keep_meshes=primers.values())
+            x = 0.0
+            for cart in carts:
+                d = max(cart.case.rim_dia, cart.case.base_dia)
+                x += d / 2
+                cp = variation.realize(cart, variation.copy_seed(seed, cart.key, "head"), "case")
+                root = make_copy(temp, f"_head.{cart.key}", cart, cp, primers, (x * MM, 0, cp.case.length * MM), 0.0, stats)
+                root.rotation_euler = (math.pi, 0.0, math.pi)  # head up, headstamp upright in the top view
+                x += d / 2 + 3.0
+            width = x - 3.0
+            for ob in temp.objects:
+                if ob.parent is None:
+                    ob.location.x -= width / 2 * MM
+            top = max(c.case.length for c in carts)
+            rake = bpy.data.objects.new("_rake", bpy.data.lights.new("_rake", "SUN"))
+            rake.data.energy = 3.0
+            rake.data.angle = math.radians(1.5)
+            rake.rotation_euler = (math.radians(75), 0.0, math.radians(-35))  # low, grazing light shows the stamping
+            temp.objects.link(rake)
+            cam = _ortho_cam("_cam_top", (0, 0, (top + 50) * MM), (0, 0, 0), width * 1.04 * MM)
+            scene.camera = cam
+            scene.render.resolution_x, scene.render.resolution_y = 3000, 360
+            render(out_dir / "headstamps.jpg", samples=96)
 
-    # fired cases lying on their sides, mouths toward the camera: soot inside, dirt outside
-    for ob in list(temp.objects):
-        if ob.type != "CAMERA":
-            bpy.data.objects.remove(ob)
-    turn = math.radians(40)  # mouths angled toward the camera so the inside shows
-    x = 0.0
-    for cart in carts:
-        d = max(cart.case.rim_dia, cart.case.base_dia) + 0.3
-        foot = max(d, cart.case.length * math.sin(turn))
-        x += foot / 2
-        cp = variation.realize(cart, variation.copy_seed(seed, cart.key, "fired-detail"), "fired")
-        # lying on its side; the head sits back and to the left, the mouth forward and right
-        cx, cy = x - cart.case.length / 2 * math.sin(turn), cart.case.length / 2 * math.cos(turn)
-        root = make_copy(temp, f"_fired.{cart.key}", cart, cp, None, (cx * MM, cy * MM, d / 2 * MM), 0.0, stats)
-        root.rotation_euler = (math.pi / 2, 0.0, turn)  # axis runs (+sin, -cos): mouth forward and right
-        x += foot / 2 + 5.0
-    width = x - 5.0
-    for ob in temp.objects:
-        if ob.parent is None and ob.type == "EMPTY":
-            ob.location.x -= width / 2 * MM
-    cam = _ortho_cam("_cam_fired", (0, -1.0, 0.75), (0, 0.0, 0.004), width * 1.08 * MM)
-    scene.camera = cam
-    scene.render.resolution_x, scene.render.resolution_y = 2400, 1000
-    render(out_dir / "fired.jpg", samples=96)
-
-    main.hide_render = False
-    scene.camera = bpy.data.objects["Cam_Overview"]
-    scene.render.resolution_x, scene.render.resolution_y = 1920, 1080
+            # fired cases lying on their sides, mouths toward the camera: soot inside, dirt outside
+            cached_primers = list(primers.values())
+            primers.clear()
+            _clear_detail(temp, extra_meshes=cached_primers)
+            turn = math.radians(40)  # mouths angled toward the camera so the inside shows
+            x = 0.0
+            for cart in carts:
+                d = max(cart.case.rim_dia, cart.case.base_dia) + 0.3
+                foot = max(d, cart.case.length * math.sin(turn))
+                x += foot / 2
+                cp = variation.realize(cart, variation.copy_seed(seed, cart.key, "fired-detail"), "fired")
+                # lying on its side; the head sits back and to the left, the mouth forward and right
+                cx, cy = x - cart.case.length / 2 * math.sin(turn), cart.case.length / 2 * math.cos(turn)
+                root = make_copy(temp, f"_fired.{cart.key}", cart, cp, None, (cx * MM, cy * MM, d / 2 * MM), 0.0, stats)
+                root.rotation_euler = (math.pi / 2, 0.0, turn)  # axis runs (+sin, -cos): mouth forward and right
+                x += foot / 2 + 5.0
+            width = x - 5.0
+            for ob in temp.objects:
+                if ob.parent is None and ob.type == "EMPTY":
+                    ob.location.x -= width / 2 * MM
+            cam = _ortho_cam("_cam_fired", (0, -1.0, 0.75), (0, 0.0, 0.004), width * 1.08 * MM)
+            scene.camera = cam
+            scene.render.resolution_x, scene.render.resolution_y = 2400, 1000
+            render(out_dir / "fired.jpg", samples=96)
+    finally:
+        cached_primers = list(primers.values())
+        primers.clear()
+        _clear_detail(temp, extra_meshes=cached_primers)
+        if temp.name in bpy.data.collections:
+            bpy.data.collections.remove(temp)
+        main.hide_render = prev_hide_render
+        scene.camera = prev_camera
+        scene.render.resolution_x, scene.render.resolution_y = prev_res
 
 
 def _ortho_cam(name, loc, target, ortho_scale):

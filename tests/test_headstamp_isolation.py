@@ -117,6 +117,12 @@ class _SceneProxy:
     def __getattr__(self, name):
         return getattr(self._real, name)
 
+    def __setattr__(self, name, value):
+        if name in ("_real", "_root"):
+            super().__setattr__(name, value)
+        else:
+            setattr(self._real, name, value)
+
 
 class _CollectionProxy:
     def __init__(self, real_coll, root):
@@ -525,6 +531,160 @@ def test_scoped_scratch_scene_reuse_and_cleanup():
         scene.bpy = orig_scene_bpy
 
 
+def test_render_details_scratch_primers_and_cleanup():
+    scene.reset_scene("eevee")
+    main = bpy.data.collections.new("Cartridges")
+    bpy.context.scene.collection.children.link(main)
+    # Sentinel object/mesh in Cartridges to ensure render_details never frees layout data.
+    sentinel_me = bpy.data.meshes.new("_sentinel_layout_mesh")
+    sentinel_ob = bpy.data.objects.new("_sentinel_layout_ob", sentinel_me)
+    main.objects.link(sentinel_ob)
+    cam_data = bpy.data.cameras.new("Cam_Overview")
+    cam_ob = bpy.data.objects.new("Cam_Overview", cam_data)
+    bpy.context.scene.collection.objects.link(cam_ob)
+    bpy.context.scene.camera = cam_ob
+    bpy.context.scene.render.resolution_x, bpy.context.scene.render.resolution_y = 1280, 720
+    main.hide_render = False
+
+    carts = specs.load_all()
+    seed = 1
+    expected_unfired_keys = set()
+    for cart in carts:
+        if cart.case.rimfire:
+            continue
+        cp_l = variation.realize(cart, variation.copy_seed(seed, cart.key, "lineup"), "loaded")
+        cp_h = variation.realize(cart, variation.copy_seed(seed, cart.key, "head"), "case")
+        expected_unfired_keys.add((cart.key, cp_l.case.primer_cup))
+        expected_unfired_keys.add((cart.key, cp_h.case.primer_cup))
+
+    proxy = _BpyProxy(bpy)
+    orig_mesh_bpy = mesh.bpy
+    orig_scene_bpy = scene.bpy
+    orig_render = scene.render
+    orig_primer = scene.primer_mesh
+
+    scenes_before = len(bpy.data.scenes)
+    objects_before = len(bpy.data.objects)
+    meshes_before = len(bpy.data.meshes)
+    lights_before = len(bpy.data.lights)
+    cameras_before = len(bpy.data.cameras)
+    colls_before = len(bpy.data.collections)
+
+    unfired_builds = 0
+    fired_builds = 0
+    rendered_files: list[str] = []
+
+    def tracked_primer(cart, cp=None, name=None, metal=None):
+        nonlocal unfired_builds, fired_builds
+        res = orig_primer(cart, cp=cp, name=name, metal=metal)
+        if res is not None:
+            if cp is None:
+                unfired_builds += 1
+            else:
+                fired_builds += 1
+        return res
+
+    def fake_render(path, samples=None):
+        rendered_files.append(Path(path).name)
+
+    mesh.bpy = proxy
+    scene.bpy = proxy
+    scene.render = fake_render
+    scene.primer_mesh = tracked_primer
+    try:
+        scene.render_details(carts, Path("/tmp/_test_render_details"), seed=seed)
+
+        scratch_creations = [n for n in proxy.scenes_created if n == "_headstamp_scratch"]
+        check(
+            len(scratch_creations) == 1,
+            f"render_details creates exactly 1 _headstamp_scratch scene across 27 copies (got {len(scratch_creations)})",
+        )
+        check(rendered_files == ["lineup.jpg", "headstamps.jpg", "fired.jpg"], f"render_details ran all 3 passes ({rendered_files})")
+        check(
+            unfired_builds == len(expected_unfired_keys) and unfired_builds < 16,
+            f"render_details caches unfired primers across lineup & headstamps (built {unfired_builds}, expected {len(expected_unfired_keys)}, vs 16 uncached)",
+        )
+        check(fired_builds == 8, f"render_details builds 8 struck fired primers (got {fired_builds})")
+        check(proxy.depsgraph_calls == 0, f"render_details: zero active-scene depsgraph calls (got {proxy.depsgraph_calls})")
+        temp_links = [n for n in proxy.scene_links if n.startswith("_case") or n.startswith("_tool")]
+        check(len(temp_links) == 0, f"render_details: zero temporary _case/_tool scene links (got {temp_links})")
+        check("_detail" not in bpy.data.collections, "render_details: _detail collection removed on exit")
+        check(len(bpy.data.scenes) == scenes_before, f"render_details: zero orphan scenes ({scenes_before} -> {len(bpy.data.scenes)})")
+        check(len(bpy.data.objects) == objects_before, f"render_details: zero orphan objects ({objects_before} -> {len(bpy.data.objects)})")
+        check(len(bpy.data.meshes) == meshes_before, f"render_details: zero orphan meshes ({meshes_before} -> {len(bpy.data.meshes)})")
+        check(len(bpy.data.lights) == lights_before, f"render_details: zero orphan lights ({lights_before} -> {len(bpy.data.lights)})")
+        check(len(bpy.data.cameras) == cameras_before, f"render_details: zero orphan cameras ({cameras_before} -> {len(bpy.data.cameras)})")
+        check(len(bpy.data.collections) == colls_before, f"render_details: zero orphan collections ({colls_before} -> {len(bpy.data.collections)})")
+        check(sentinel_me.name in bpy.data.meshes and sentinel_ob.name in bpy.data.objects, "render_details: Cartridges sentinel preserved")
+        check(main.hide_render is False, "render_details: main.hide_render restored")
+        check(bpy.context.scene.camera == cam_ob, "render_details: active camera restored")
+        check(
+            (bpy.context.scene.render.resolution_x, bpy.context.scene.render.resolution_y) == (1280, 720),
+            "render_details: render resolution restored",
+        )
+
+        # Verify full cache reuse (at most 8 unfired centerfire primers for 9 cartridges) when
+        # lineup and headstamps share identical primer metals.
+        orig_realize = scene.variation.realize
+        unfired_builds = 0
+        proxy.scenes_created.clear()
+
+        def uniform_primer_realize(cart, copy_seed, kind="loaded", condition=None):
+            cp = orig_realize(cart, copy_seed, kind, condition)
+            cp.case.primer_cup = "brass"
+            return cp
+
+        scene.variation.realize = uniform_primer_realize
+        try:
+            scene.render_details(carts, Path("/tmp/_test_render_details_uniform"), seed=seed)
+        finally:
+            scene.variation.realize = orig_realize
+
+        check(
+            unfired_builds == 8,
+            f"render_details builds exactly 8 unfired centerfire primers when metals match across passes (got {unfired_builds})",
+        )
+        check(len(bpy.data.meshes) == meshes_before, f"render_details uniform pass: zero orphan meshes ({meshes_before} -> {len(bpy.data.meshes)})")
+
+        # Verify exception during render still cleans up _detail, cached primers, scratch scene, and restores state.
+        for fail_on in ("lineup.jpg", "headstamps.jpg"):
+            proxy.scenes_created.clear()
+
+            def boom_render(path, samples=None):
+                if Path(path).name == fail_on:
+                    raise RuntimeError(f"injected render failure on {fail_on}")
+
+            scene.render = boom_render
+            raised = False
+            try:
+                scene.render_details(carts[:3], Path("/tmp/_test_render_details_err"), seed=seed)
+            except RuntimeError:
+                raised = True
+            check(raised, f"render_details exception on {fail_on} propagated cleanly")
+            check("_detail" not in bpy.data.collections, f"render_details error ({fail_on}): _detail collection removed")
+            check(len(bpy.data.scenes) == scenes_before, f"render_details error ({fail_on}): zero orphan scenes")
+            check(len(bpy.data.objects) == objects_before, f"render_details error ({fail_on}): zero orphan objects")
+            check(len(bpy.data.meshes) == meshes_before, f"render_details error ({fail_on}): zero orphan meshes")
+            check(len(bpy.data.lights) == lights_before, f"render_details error ({fail_on}): zero orphan lights")
+            check(len(bpy.data.cameras) == cameras_before, f"render_details error ({fail_on}): zero orphan cameras")
+            check(len(bpy.data.collections) == colls_before, f"render_details error ({fail_on}): zero orphan collections")
+            check(
+                mesh._active_scratch_scene is None and mesh._scratch_scene_depth == 0,
+                f"render_details error ({fail_on}): scratch scene state reset",
+            )
+            check(main.hide_render is False, f"render_details error ({fail_on}): main.hide_render restored")
+            check(bpy.context.scene.camera == cam_ob, f"render_details error ({fail_on}): active camera restored")
+            check(
+                (bpy.context.scene.render.resolution_x, bpy.context.scene.render.resolution_y) == (1280, 720),
+                f"render_details error ({fail_on}): render resolution restored",
+            )
+    finally:
+        mesh.bpy = orig_mesh_bpy
+        scene.bpy = orig_scene_bpy
+        scene.render = orig_render
+        scene.primer_mesh = orig_primer
+
+
 def test_slice_and_cap_head_foreach_set_and_early_return_cleanup():
     orig_bmesh = mesh.bmesh
 
@@ -672,6 +832,7 @@ def main():
     test_vectorized_boundary_half_edges_equivalence()
     test_scoped_scratch_scene_reuse_and_cleanup()
     test_slice_and_cap_head_foreach_set_and_early_return_cleanup()
+    test_render_details_scratch_primers_and_cleanup()
     print(f"\n{len(FAILS)} failed" if FAILS else "\nall passed")
     sys.exit(1 if FAILS else 0)
 

@@ -199,14 +199,29 @@ class _Maker:
         return root
 
 
+def _root_of(ob):
+    if ob.get("cartridge"):
+        return ob
+    parent = ob.parent
+    if parent and parent.get("cartridge"):
+        return parent
+    return None
+
+
 def _roots(context):
     """Selected Gun Food copies (a selected part counts as its whole copy)."""
     out = []
+    seen = set()
     for ob in context.selected_objects:
-        root = ob if ob.get("cartridge") else (ob.parent if ob.parent and ob.parent.get("cartridge") else None)
-        if root and root not in out:
+        root = _root_of(ob)
+        if root is not None and root not in seen:
+            seen.add(root)
             out.append(root)
     return out
+
+
+def _has_root(context):
+    return any(_root_of(ob) is not None for ob in context.selected_objects)
 
 
 def _delete(root):
@@ -268,7 +283,7 @@ class GUNFOOD_OT_reroll(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return bool(_roots(context))
+        return _has_root(context)
 
     def execute(self, context):
         s = context.scene.gun_food
@@ -301,7 +316,7 @@ class GUNFOOD_OT_duplicate(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return bool(_roots(context))
+        return _has_root(context)
 
     def execute(self, context):
         s = context.scene.gun_food

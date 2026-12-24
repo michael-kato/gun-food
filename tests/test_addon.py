@@ -7,8 +7,11 @@ Exercises every operator (add, overrides, a bad override, re-roll, duplicate, ca
 EEVEE tuning) and checks the copies, collections and leftover data. ~40 s, most of it the catalog.
 """
 
+import statistics
 import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import bpy
 
@@ -29,11 +32,13 @@ if INSTALLED:
     if pkg is None:
         sys.exit(1)
     specs = sys.modules[pkg.__name__ + ".specs"]
+    addon = sys.modules[pkg.__name__ + ".blender.addon"]
     check(Path(specs.SPEC_DIR).parent.name == "data", f"specs load from the bundled data ({specs.SPEC_DIR})")
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     import cartridges
     from cartridges import specs
+    from cartridges.blender import addon
 
     cartridges.register()
 
@@ -165,6 +170,157 @@ for use in (False, True):
             if hasattr(p, fn):
                 getattr(p, fn)(stub, bpy.context)
 check(len(panels) == 2 and not bad, f"panels draw ({len(panels)} panels; bad names: {bad or 'none'})")
+
+# _roots and operator poll: empty, non-cartridge, mixed child/root order, short-circuit, and linear scaling
+empty_ctx = SimpleNamespace(selected_objects=[])
+check(addon._roots(empty_ctx) == [], "_roots returns [] on empty selection")
+check(
+    not addon._has_root(empty_ctx)
+    and not addon.GUNFOOD_OT_reroll.poll(empty_ctx)
+    and not addon.GUNFOOD_OT_duplicate.poll(empty_ctx),
+    "poll returns False on empty selection",
+)
+
+temp_objs = []
+try:
+    plain_parent = bpy.data.objects.new("gf_test_plain_parent", None)
+    plain_child = bpy.data.objects.new("gf_test_plain_child", None)
+    plain_child.parent = plain_parent
+    temp_objs.extend((plain_parent, plain_child))
+
+    plain_ctx = SimpleNamespace(selected_objects=[plain_parent, plain_child])
+    check(addon._roots(plain_ctx) == [], "_roots returns [] on non-cartridge selection")
+    check(
+        not addon._has_root(plain_ctx)
+        and not addon.GUNFOOD_OT_reroll.poll(plain_ctx)
+        and not addon.GUNFOOD_OT_duplicate.poll(plain_ctx),
+        "poll returns False on non-cartridge selection",
+    )
+
+    test_roots = []
+    test_children = []
+    for i in range(3):
+        r = bpy.data.objects.new(f"gf_test_root_{i}", None)
+        r["cartridge"] = "9mm"
+        test_roots.append(r)
+        temp_objs.append(r)
+        parts = []
+        for part in ("case", "primer", "bullet"):
+            ch = bpy.data.objects.new(f"gf_test_root_{i}.{part}", None)
+            ch.parent = r
+            parts.append(ch)
+            temp_objs.append(ch)
+        test_children.append(parts)
+
+    mixed = [
+        plain_parent,
+        test_children[2][0],  # first-seen: root 2 via child
+        test_children[0][1],  # first-seen: root 0 via child
+        test_roots[2],  # duplicate root 2
+        test_children[0][2],  # duplicate root 0 via another child
+        test_roots[0],  # duplicate root 0
+        plain_child,
+        test_roots[1],  # first-seen: root 1 via root
+        test_children[1][0],  # duplicate root 1 via child
+        test_children[2][2],  # duplicate root 2 via child
+    ]
+    mixed_ctx = SimpleNamespace(selected_objects=mixed)
+    check(
+        addon._roots(mixed_ctx) == [test_roots[2], test_roots[0], test_roots[1]],
+        "_roots deduplicates mixed child/root selections in first-seen order",
+    )
+    check(
+        addon._has_root(mixed_ctx)
+        and addon.GUNFOOD_OT_reroll.poll(mixed_ctx)
+        and addon.GUNFOOD_OT_duplicate.poll(mixed_ctx),
+        "poll returns True on mixed cartridge selection",
+    )
+
+    # real bpy.context check: deselect all -> False; select one child -> True with parent root
+    for o in list(bpy.context.selected_objects):
+        o.select_set(False)
+    check(not ops.reroll.poll() and not ops.duplicate_variation.poll(), "real context poll is False with no selection")
+    sample_root = roots()[0]
+    sample_child = sample_root.children[0]
+    sample_child.select_set(True)
+    check(
+        ops.reroll.poll() and ops.duplicate_variation.poll() and addon._roots(bpy.context) == [sample_root],
+        "real context child selection resolves to parent root",
+    )
+    sample_child.select_set(False)
+
+    # short-circuit check: poll must stop on the first matching object
+    class CountingSelection:
+        def __init__(self, items):
+            self._items = items
+            self.visited = 0
+
+        def __iter__(self):
+            for item in self._items:
+                self.visited += 1
+                yield item
+
+    filler = [plain_parent] * 1000
+    for idx, seq in (
+        (0, [test_roots[0], *filler]),
+        (2, [plain_parent, plain_child, test_children[1][0], *filler]),
+    ):
+        for op_cls in (addon.GUNFOOD_OT_reroll, addon.GUNFOOD_OT_duplicate):
+            counting = CountingSelection(seq)
+            ok = op_cls.poll(SimpleNamespace(selected_objects=counting))
+            check(
+                ok and counting.visited == idx + 1,
+                f"{op_cls.__name__}.poll short-circuits at match index {idx} (visited {counting.visited})",
+            )
+
+    # scaling check: _roots scales linearly on 500 and 1,000 copies and 2x poll stays sub-millisecond
+    def _bench_copies(n):
+        objs = []
+        expected = []
+        try:
+            for i in range(n):
+                r = bpy.data.objects.new(f"gf_bench_{n}_{i}", None)
+                r["cartridge"] = "9mm"
+                expected.append(r)
+                objs.append(r)
+                for part in ("case", "primer", "bullet"):
+                    ch = bpy.data.objects.new(f"gf_bench_{n}_{i}.{part}", None)
+                    ch.parent = r
+                    objs.append(ch)
+            ctx = SimpleNamespace(selected_objects=objs)
+            got = addon._roots(ctx)
+            check(got == expected, f"_roots returns all {n} unique roots in order")
+            roots_ms = []
+            polls_ms = []
+            for _ in range(5):
+                t0 = time.perf_counter()
+                addon._roots(ctx)
+                roots_ms.append((time.perf_counter() - t0) * 1000.0)
+                t0 = time.perf_counter()
+                p1 = addon.GUNFOOD_OT_reroll.poll(ctx)
+                p2 = addon.GUNFOOD_OT_duplicate.poll(ctx)
+                polls_ms.append((time.perf_counter() - t0) * 1000.0)
+                if not (p1 and p2):
+                    check(False, f"poll returned False for {n} copies")
+            return statistics.median(roots_ms), statistics.median(polls_ms)
+        finally:
+            for o in objs:
+                bpy.data.objects.remove(o)
+
+    roots_500, polls_500 = _bench_copies(500)
+    roots_1000, polls_1000 = _bench_copies(1000)
+    ratio = roots_1000 / max(roots_500, 1e-9)
+    check(
+        ratio < 3.0,
+        f"_roots scales linearly ({roots_500:.3f} ms @ 500 -> {roots_1000:.3f} ms @ 1000, ratio {ratio:.2f}x)",
+    )
+    check(
+        polls_500 < 1.0 and polls_1000 < 1.0,
+        f"2x poll short-circuits fast ({polls_500:.4f} ms @ 500, {polls_1000:.4f} ms @ 1000)",
+    )
+finally:
+    for o in temp_objs:
+        bpy.data.objects.remove(o)
 
 if not INSTALLED:
     cartridges.unregister()
